@@ -1,69 +1,66 @@
-# dp-grams-c.py
+# dp_grams_c.py
 
-import numpy as np
-from typing import Optional, Tuple
 import os
 import sys
+from typing import Optional, Tuple, Union
+
+import numpy as np
 
 # Ensure local imports work when run as a script
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from main_scripts.dp_grams import dp_grams
+from main_scripts.dp_grams import DPGramsInitInfo, dp_grams
 from main_scripts.merge import merge_modes, merge_modes_agglomerative
-from main_scripts.bandwidth import silverman_bandwidth
-
-
-def _child_rng(master: np.random.Generator) -> np.random.Generator:
-    """
-    Derive an independent child RNG from a master RNG.
-    """
-    seed = int(master.integers(0, 2**31 - 1))
-    return np.random.default_rng(seed)
 
 
 def dpms_private(
     data: np.ndarray,
     epsilon_modes: float,
     delta: float = 1e-5,
-    p_seed: float = 0.1,
-    bandwidth_multiplier: float = 1.0,
+    R: Optional[float] = None,
+    h: Optional[float] = None,
+    bandwidth_multiplier: Optional[float] = None,
     clip_multiplier: float = 1.0,
     m: Optional[int] = None,
     rng: Optional[np.random.Generator] = None,
     k_est: Optional[int] = None,
-) -> Tuple[np.ndarray, np.ndarray]:
+    kappa_init: float = 5.0,
+    eta: float = 1.0,
+    cT: float = 1.0,
+    suppression_radius: Optional[float] = None,
+    c_rho: float = 2.0,
+    h_dap: Optional[float] = None,
+    beta_dap: float = 3.0,
+    candidate_points: Optional[np.ndarray] = None,
+    init_epsilon_frac: float = 0.1,
+    dap_score_multiplier: float = 3.0,
+    dap_grid_multiplier: float = 1.0,
+    return_info: bool = False,
+) -> Union[
+    Tuple[np.ndarray, np.ndarray],
+    Tuple[Tuple[np.ndarray, np.ndarray], float, DPGramsInitInfo],
+]:
     """
-    Differentially private clustering via DP-GRAMS + deterministic label assignment.
+    Differentially private clustering via DP-GRAMS followed by deterministic
+    nearest-center assignment.
 
-    Parameters
-    ----------
-    data : np.ndarray, shape (n, d)
-        Input dataset.
-    epsilon_modes : float
-        Privacy budget epsilon used inside DP-GRAMS to learn private modes.
-    delta : float, default=1e-5
-        Privacy parameter delta for DP-GRAMS.
-    p_seed : float, default=0.1
-        Fraction of points used as initial seeds in DP-GRAMS (p0 in the paper).
-    bandwidth_multiplier : float, default=1.0
-        Scale factor applied to Silverman's bandwidth for DP-GRAMS.
-    clip_multiplier : float, default=1.0
-        Multiplier on the clipping constant C in DP-GRAMS.
-    m : int, optional
-        Minibatch size for DP-GRAMS. If None, dp_grams defaults to m ~ n / log n.
-    rng : np.random.Generator, optional
-        RNG for reproducibility. If None, a new Generator is created.
-    k_est : int, optional
-        If provided, enforce exactly k_est clusters via agglomerative merging.
-        If None, use merge_modes with a distance-based threshold.
+    Pipeline
+    --------
+    1. Run DP-GRAMS on ``data`` to obtain private mode estimates.
+    2. If ``k_est`` is provided, merge private modes by agglomerative clustering
+       into at most ``k_est`` centers.
+       Otherwise, use the default radius-based ``merge_modes`` routine.
+    3. Assign each data point to the nearest merged private center.
 
-    Returns
-    -------
-    merged_modes : np.ndarray, shape (k, d)
-        DP cluster centers (merged private modes).
-    labels : np.ndarray, shape (n,)
-        Deterministic cluster assignment for each data point:
-        labels[i] = argmin_j ||x_i - merged_modes[j]||_2.
+    Notes
+    -----
+    ``R``, ``c_rho``, ``dap_score_multiplier``, and
+    ``dap_grid_multiplier`` are passed through to the DAP initialization in
+    ``dp_grams``. If ``candidate_points`` is None, ``dp_grams`` builds its
+    public DAP grid. If ``candidate_points`` is supplied, those supplied
+    candidates are used instead. Anchor mean-shift smoothing arguments are
+    intentionally not exposed here because the current cleaned ``dp_grams``
+    uses DAP anchors directly as initial modes.
     """
     if rng is None:
         rng = np.random.default_rng()
@@ -71,56 +68,144 @@ def dpms_private(
     data = np.asarray(data, dtype=float)
     if data.ndim != 2:
         raise ValueError("data must be a 2D array of shape (n, d).")
+    if not np.all(np.isfinite(data)):
+        raise ValueError("data must contain only finite values.")
 
     n, d = data.shape
+    if n < 2:
+        raise ValueError("data must contain at least 2 samples.")
+    if not (epsilon_modes > 0):
+        raise ValueError("epsilon_modes must be > 0.")
+    if not (0 < delta < 1):
+        raise ValueError("delta must be in (0,1).")
+    if R is not None:
+        if not (np.isfinite(R) and R > 0):
+            raise ValueError("R must be None or a finite positive number.")
+    if not (np.isfinite(clip_multiplier) and clip_multiplier > 0):
+        raise ValueError("clip_multiplier must be finite and > 0.")
+    if not (np.isfinite(kappa_init) and kappa_init > 0):
+        raise ValueError("kappa_init must be finite and > 0.")
+    if not np.isfinite(eta):
+        raise ValueError("eta must be finite.")
+    if not (np.isfinite(cT) and cT > 0):
+        raise ValueError("cT must be finite and > 0.")
+    if not (np.isfinite(c_rho) and c_rho > 0):
+        raise ValueError("c_rho must be finite and > 0.")
+    if not (np.isfinite(beta_dap) and beta_dap > 0):
+        raise ValueError("beta_dap must be finite and > 0.")
+    if not (0 < init_epsilon_frac < 1):
+        raise ValueError("init_epsilon_frac must be in (0,1).")
+    if bandwidth_multiplier is not None:
+        if not (np.isfinite(bandwidth_multiplier) and bandwidth_multiplier > 0):
+            raise ValueError(
+                "bandwidth_multiplier must be None or a finite positive number."
+            )
+    if h is not None:
+        if not (np.isfinite(h) and h > 0):
+            raise ValueError("h must be None or a finite positive number.")
+    if h is not None and bandwidth_multiplier is not None:
+        raise ValueError("Provide at most one of h and bandwidth_multiplier.")
+    if h_dap is not None:
+        if not (np.isfinite(h_dap) and h_dap > 0):
+            raise ValueError("h_dap must be None or a finite positive number.")
+    if k_est is not None:
+        if not (isinstance(k_est, (int, np.integer)) and k_est > 0):
+            raise ValueError("k_est must be None or a positive integer.")
+    if candidate_points is not None:
+        candidate_points = np.asarray(candidate_points, dtype=float)
+        if candidate_points.ndim != 2 or candidate_points.shape[1] != d:
+            raise ValueError(
+                f"candidate_points must have shape (N_cand, {d}). "
+                f"Got {candidate_points.shape}."
+            )
+        if not np.all(np.isfinite(candidate_points)):
+            raise ValueError("candidate_points must contain only finite values.")
+    if not (np.isfinite(dap_score_multiplier) and dap_score_multiplier > 0):
+        raise ValueError("dap_score_multiplier must be finite and > 0.")
+    if not (np.isfinite(dap_grid_multiplier) and dap_grid_multiplier > 0):
+        raise ValueError("dap_grid_multiplier must be finite and > 0.")
 
-    # ------------------------------------------------------------
-    # Bandwidth for DP-GRAMS
-    # ------------------------------------------------------------
-    # Use simple non-private optimal rate (log n / n)^{1/(d+6)}.
-    h = (np.log(n) / n) ** (1 / (d + 6))
-    h = float(h) * float(bandwidth_multiplier)
-    # print("[DEBUG] Bandwidth used:", h)
+    if h is None and bandwidth_multiplier is not None:
+        base_h = (np.log(max(3, n)) / n) ** (1.0 / (d + 6.0))
+        h_used_arg = float(base_h) * float(bandwidth_multiplier)
+    else:
+        h_used_arg = h
 
-    # ------------------------------------------------------------
-    # Run DP-GRAMS to obtain private modes
-    # ------------------------------------------------------------
-    child = _child_rng(rng)
-    _, dp_modes = dp_grams(
+    dp_kwargs = dict(
         X=data,
         epsilon=epsilon_modes,
         delta=delta,
-        p0=p_seed,
-        rng=child,
-        h=h,
-        clip_multiplier=clip_multiplier,
+        R=R,
+        rng=rng,
+        T=None,
+        cT=cT,
+        h=h_used_arg,
+        h_dap=h_dap,
+        beta_dap=beta_dap,
         m=m,
+        clip_multiplier=clip_multiplier,
+        kappa_init=kappa_init,
+        eta=eta,
+        suppression_radius=suppression_radius,
+        c_rho=c_rho,
+        candidate_points=candidate_points,
+        init_epsilon_frac=init_epsilon_frac,
+        dap_score_multiplier=dap_score_multiplier,
+        dap_grid_multiplier=dap_grid_multiplier,
     )
 
-    if dp_modes.size == 0:
-        # Degenerate: no modes found; return empty centers + dummy labels
-        return np.empty((0, d)), np.zeros(n, dtype=int)
+    if return_info:
+        h_used, dp_modes, init_info = dp_grams(
+            **dp_kwargs,
+            return_init_info=True,
+        )
+    else:
+        h_used, dp_modes = dp_grams(
+            **dp_kwargs,
+            return_init_info=False,
+        )
+        init_info = None
 
-    # ------------------------------------------------------------
-    # Merge DP modes into final cluster centers
-    # ------------------------------------------------------------
+    if dp_modes.size == 0:
+        empty_modes = np.empty((0, d), dtype=float)
+        empty_labels = np.zeros(n, dtype=int)
+        if return_info and init_info is not None:
+            return (empty_modes, empty_labels), float(h_used), init_info
+        return empty_modes, empty_labels
+
+    dp_modes = np.atleast_2d(np.asarray(dp_modes, dtype=float))
+    if dp_modes.ndim != 2 or dp_modes.shape[1] != d:
+        raise ValueError(
+            f"dp_grams returned modes with shape {dp_modes.shape}; expected (*, {d})."
+        )
+
     if k_est is None:
-        # Distance-threshold-based merging
         merged_modes = merge_modes(dp_modes)
     else:
-        # Force exactly k_est clusters using agglomerative clustering
-        merged_modes = merge_modes_agglomerative(dp_modes, n_clusters=k_est)
+        # Agglomerative merging cannot request more clusters than available
+        # private mode estimates. Cap to avoid sklearn/agglomerative failures.
+        n_private_modes = int(dp_modes.shape[0])
+        n_clusters = min(int(k_est), n_private_modes)
+        merged_modes = merge_modes_agglomerative(dp_modes, n_clusters=n_clusters)
 
-    k = merged_modes.shape[0]
-    if k == 0:
-        # Safety: if merging somehow collapses everything, fall back
-        return np.empty((0, d)), np.zeros(n, dtype=int)
+    if merged_modes.size == 0:
+        empty_modes = np.empty((0, d), dtype=float)
+        empty_labels = np.zeros(n, dtype=int)
+        if return_info and init_info is not None:
+            return (empty_modes, empty_labels), float(h_used), init_info
+        return empty_modes, empty_labels
 
-    # ------------------------------------------------------------
-    # Deterministic cluster assignment by nearest private center
-    # ------------------------------------------------------------
-    diffs = data[:, None, :] - merged_modes[None, :, :]   # (n, k, d)
-    dists = np.linalg.norm(diffs, axis=2)                 # (n, k)
-    labels = np.argmin(dists, axis=1).astype(int)         # (n,)
+    merged_modes = np.atleast_2d(np.asarray(merged_modes, dtype=float))
+    if merged_modes.ndim != 2 or merged_modes.shape[1] != d:
+        raise ValueError(
+            f"merged modes have shape {merged_modes.shape}; expected (*, {d})."
+        )
+
+    diffs = data[:, None, :] - merged_modes[None, :, :]
+    dists = np.linalg.norm(diffs, axis=2)
+    labels = np.argmin(dists, axis=1).astype(int)
+
+    if return_info and init_info is not None:
+        return (merged_modes, labels), float(h_used), init_info
 
     return merged_modes, labels

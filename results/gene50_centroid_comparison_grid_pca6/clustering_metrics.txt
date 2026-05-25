@@ -1,0 +1,19 @@
+Classes: ['BRCA', 'COAD', 'KIRC', 'LUAD', 'PRAD']
+Raw standardized shape: n=801, d=20531
+Shared PCA dimension for all methods: 6
+PCA whitening: True
+PCA cumulative variance: 0.39219555
+All methods clustered on the shared PCA representation.
+Centroid MSE is computed after inverse PCA back to standardized gene space.
+DP-GRAMS-C candidate_points = None; no data points are used as DAP candidates.
+DP-GRAMS-C R = None; current dp_grams.py infers robust R90.
+DAP diagnostic R90=2.22414956, h_dap=0.67111004, axis_count≈9, full_grid_candidates≈531441
+Silverman bandwidth h = 0.64411500
+DP-GRAMS h_used = 0.64411500
+DP-GRAMS-C settings: kappa_init=5.0, init_epsilon_frac=0.1, clip_multiplier=0.1, eta=1.0, c_rho=5.0, dap_score_multiplier=3.0, dap_grid_multiplier=1.0, R=None
+DP-GRAMS-C candidate_source=public_grid
+DP-GRAMS-C k=34, n_candidates=531441
+MS Clustering: ARI=0.8160, NMI=0.8459, MSE=527.335094, Runtime=0.0239s
+DP-GRAMS-C: ARI=0.7974, NMI=0.8446, MSE=700.850041, Runtime=2.9964s
+KMeans: ARI=0.8166, NMI=0.8631, MSE=340.236300, Runtime=0.0665s
+DP-KMeans: ARI=0.0537, NMI=0.1201, MSE=14822.002965, Runtime=0.0224s

@@ -1,5 +1,20 @@
-Silverman bandwidth h_base = 5.21625323
-MS Clustering: ARI=0.5794, NMI=0.6872, MSE=10.242391, Runtime=0.3328s
-DP-GRAMS-C: ARI=0.6108, NMI=0.7269, MSE=554.228200, Runtime=0.1706s
-KMeans: ARI=0.6694, NMI=0.7466, MSE=3.916974, Runtime=0.0670s
-DP-KMeans: ARI=0.0000, NMI=0.0055, MSE=2247.698072, Runtime=0.3682s
+Digits comparison with standardized raw features and fixed PCA clustering space
+n = 1797, raw d = 64, PCA_DIM = 6, PCA_WHITEN = False
+PCA cumulative variance = 0.45612068
+All methods clustered on the shared PCA representation.
+Centroid MSE is computed after inverse PCA back to standardized raw feature space.
+DP-GRAMS-C candidate_points = None; public-box grid DAP is used.
+DP-GRAMS-C internal d_ambient = 6
+DP-GRAMS-C candidate_source = public_grid
+DAP grid R diagnostic = 5.18968355 (inferred as 90% quantile of max abs PCA coordinate per sample)
+DAP grid points = 15625
+DAP grid h_dap = 3.16701312
+DAP grid cdist_GiB approx = 0.209198
+Silverman bandwidth = 1.27974046
+Bandwidth multiplier = 1.0
+DP-GRAMS h_used = 1.27974046
+DP-GRAMS-C settings: kappa_init=5.0, init_epsilon_frac=0.1, clip_multiplier=1, m_fraction=1.0, eta=1.0, c_rho=5.0, dap_score_multiplier=2.0, dap_grid_multiplier=5.0, R=None, candidate_points=None
+MS Clustering: ARI=0.4651, NMI=0.5960, MSE=26.169435, Runtime=0.0800s
+DP-GRAMS-C: ARI=0.4168, NMI=0.5518, MSE=29.133703, Runtime=0.1563s
+KMeans: ARI=0.4244, NMI=0.5616, MSE=21.232681, Runtime=0.0837s
+DP-KMeans: ARI=0.1051, NMI=0.2266, MSE=177.836725, Runtime=0.0423s

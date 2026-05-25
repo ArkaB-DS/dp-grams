@@ -1,0 +1,49 @@
+MNIST public-candidate DP-GRAMS-C simulation
+================================================
+Full MNIST n = 70000
+Public auxiliary candidate n = 1000
+Run/evaluation n = 69000
+Representation: StandardScaler + PCA-5, whiten=True
+PCA cumulative explained variance = 0.18835968
+Candidate strategy: public MNIST auxiliary candidate points
+No grid is built for MNIST initialization in this script.
+Run/evaluation data points are not passed as candidate points.
+MS uses the same 1k public candidate points as initial modes.
+KMeans and DP-KMeans use standard fixed-seed initialization, no public init advantage.
+
+Candidate scoring diagnostic
+candidate_points x run_n = 1000 x 69000
+candidate-data pairs = 69000000
+dense distance matrix estimate = 0.514090 GiB
+coordinate operations proxy = 345000000
+
+DP-GRAMS-C settings
+delta = 1e-05
+kappa_init = 4.0
+init_epsilon_frac = 0.1
+clip_multiplier = 0.1
+eta = 1.0
+beta_dap = 3.0
+c_rho = 2.0
+dap_score_multiplier = 1.0
+dap_grid_multiplier = 1.0
+DAP grid is not used because candidate_points is supplied.
+candidate_points = public auxiliary set, shape=(1000, 5)
+Shared bandwidth h = 0.36648298
+DP-GRAMS h_used = 0.36648298
+
+DP-GRAMS init_info diagnostics present in object
+d_ambient: 5
+candidate_source: external_candidates
+R_used: 2.428509330749512
+h_dap_used: 0.45215007467473395
+h_score_used: 0.45215007467473395
+k: 45
+epsilon_init: 0.1
+eps_draw: 0.0022222222222222222
+
+Metrics
+MS Clustering: ARI=0.3139, NMI=0.4236, MSE=113.294170, Runtime=27.9256s
+DP-GRAMS-C: ARI=0.3314, NMI=0.4327, MSE=53.488818, Runtime=0.4070s
+KMeans: ARI=0.2952, NMI=0.4094, MSE=68.103630, Runtime=0.5602s
+DP-KMeans: ARI=0.3020, NMI=0.4113, MSE=176.529113, Runtime=0.5143s

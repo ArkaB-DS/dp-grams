@@ -1,12 +1,17 @@
 n_samples: 1200
 dimension d: 2
 T (MS iterations): 8
-T (DP iterations chosen): 8
+T (DP iterations): internal via dp_grams (cT * base_T)
 privacy epsilon: 1.0
 privacy delta: 1e-06
 bandwidth h (Silverman on data): 1.326928
+clip_multiplier: 0.1
+kappa_init: 1.7
+init_epsilon_frac: 0.5
+eta: 1.0
+MS initialization: full dataset as initial_modes
 
-MS MSE mean±std: 0.005278 ± 0.000026
-DP-GRAMS MSE mean±std: 0.057842 ± 0.021159
-MS time mean±std: 0.0324 ± 0.0021
-DP-GRAMS time mean±std: 0.0319 ± 0.0106
+MS MSE mean±se: 0.005275 ± 0.000000
+DP-GRAMS MSE mean±se: 0.030932 ± 0.003712
+MS time mean±se: 0.3234 ± 0.0041
+DP-GRAMS time mean±se: 0.0039 ± 0.0001

@@ -1,5 +1,3 @@
-# blobs_compare_centroids.py
-
 import numpy as np
 import os
 import sys
@@ -38,87 +36,220 @@ os.makedirs(results_dir, exist_ok=True)
 
 sns.set(style="whitegrid", context="talk")
 
-# Base synthetic blobs dataset for main clustering comparison
 base_n_samples = 1000
-n_centers = 4
 cluster_std = 1.2
+blob_centers = np.array([
+    [-2.0, -2.0],
+    [-2.0,  2.0],
+    [ 2.0, -2.0],
+    [ 2.0,  2.0],
+], dtype=float)
+n_centers = int(blob_centers.shape[0])
 
 X_raw, y_true = make_blobs(
     n_samples=base_n_samples,
-    centers=n_centers,
+    centers=blob_centers,
     cluster_std=cluster_std,
     random_state=1,
 )
 
 n, d = X_raw.shape
 
-merge_n_clusters = len(np.unique(y_true))  
-ms_T = int(np.ceil(np.log(max(2, n))))     
-ms_p = 0.1                                
+merge_n_clusters = len(np.unique(y_true))
+ms_T = int(np.ceil(np.log(max(2, n))))
+ms_p = 0.1
 delta = 1e-6
-p_seed = 0.1                               
 base_rng_seed = 41
-n_runs = 20                                
+n_runs = 20
 
-# Privacy-utility epsilon grid
 eps_modes_list = [0.1, 0.2, 0.5, 1.0, 5.0]
-
-# Sample sizes used for privacy-utility and subsampling-effect
 n_samples_list_privacy = [700, 1000, 2000, 5000]
 
-# Hyperparameter/subsampling-effect settings for DP-GRAMS-C (blobs)
-clip_grid_subsample = [0.01, 0.1, 0.5, 1.0, 2.0]
+clip_grid_subsample = [0.02, 0.035, 0.05, 0.1, 0.5]
 m_frac_grid_subsample = [0.01, 0.05, 0.1, 0.2, 1.0]
 n_runs_subsample_effect = 20
-epsilon_subsample_effect = 1.0  # epsilon_modes used for C^* and m subsampling-effect sweeps
+epsilon_subsample_effect = 1.0
 
-# Standardization for centroid MSE on base dataset
+# ---------------------------------------------------------------------
+# Explicit DP-GRAMS-C defaults
+# ---------------------------------------------------------------------
+
+DEFAULT_CLIP_MULTIPLIER = 0.05
+DEFAULT_KAPPA_INIT = 2.0
+DEFAULT_INIT_EPSILON_FRAC = 0.3
+DEFAULT_ETA = 1.0
+DEFAULT_BETA_DAP = 3.0
+DEFAULT_C_RHO = 3.0
+DEFAULT_DAP_SCORE_MULTIPLIER = 3.0
+DEFAULT_DAP_GRID_MULTIPLIER = 1.0
+DEFAULT_R = None
+DEFAULT_CANDIDATE_POINTS = None
+
+# ---------------------------------------------------------------------
+# Standardized clustering space
+# ---------------------------------------------------------------------
+# Run all clustering algorithms in standardized space.  This avoids scale/offset
+# pathologies in the public DAP grid and makes centroid MSE directly comparable.
 scaler = StandardScaler()
-X_scaled = scaler.fit_transform(X_raw)
-true_means_scaled = np.array(
-    [X_scaled[y_true == c].mean(axis=0) for c in np.unique(y_true)]
-)
-
-X = X_raw
+X = scaler.fit_transform(X_raw)
 true_means = np.array([X[y_true == c].mean(axis=0) for c in np.unique(y_true)])
+true_means_scaled = true_means.copy()
 
 # ---------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------
 def compute_metrics(y_true, labels):
-    """Compute ARI and NMI for a given clustering."""
     ari = adjusted_rand_score(y_true, labels)
     nmi = normalized_mutual_info_score(y_true, labels)
     return ari, nmi
 
+
+def standard_error(values):
+    arr = np.asarray(values, dtype=float)
+    arr = arr[np.isfinite(arr)]
+    if arr.size <= 1:
+        return 0.0
+    return float(np.std(arr, ddof=1) / np.sqrt(arr.size))
+
+
 def timed(func, *args, **kwargs):
-    """Return (result, runtime_seconds) for calling func."""
     start = time.time()
     out = func(*args, **kwargs)
     return out, time.time() - start
 
+
 def relabel_clusters(y_true, y_pred, n_clusters):
-    """
-    Relabel predicted clusters to best match true labels via Hungarian algorithm,
-    for comparability across methods.
-    """
     cm = confusion_matrix(y_true, y_pred, labels=range(n_clusters))
     row_ind, col_ind = linear_sum_assignment(-cm)
     mapping = {col: row for row, col in zip(row_ind, col_ind)}
-    return np.array([mapping[label] for label in y_pred])
+    return np.array([mapping.get(label, label) for label in y_pred], dtype=int)
+
+
+def fit_dpkmeans(X_input, eps, seed, n_clusters):
+    model = DPKMeans(
+        n_clusters=n_clusters,
+        epsilon=eps,
+        random_state=seed,
+    )
+    try:
+        model.fit(X_input)
+        return model
+    except Exception:
+        mins_local = X_input.min(axis=0)
+        maxs_local = X_input.max(axis=0)
+        model = DPKMeans(
+            n_clusters=n_clusters,
+            epsilon=eps,
+            random_state=seed,
+            bounds=(mins_local, maxs_local),
+        )
+        model.fit(X_input)
+        return model
+
+
+def run_dpgrams_c_blobs(
+    data,
+    epsilon_modes,
+    h,
+    rng,
+    *,
+    k_est,
+    clip_multiplier=DEFAULT_CLIP_MULTIPLIER,
+    m=None,
+    dap_grid_multiplier=DEFAULT_DAP_GRID_MULTIPLIER,
+):
+    """
+    Single DP-GRAMS-C call with all experiment defaults explicit.
+
+    candidate_points is intentionally None: the wrapper calls dp_grams with the
+    default public candidate grid.  No data points are passed as DAP candidates.
+    """
+    return dpms_private(
+        data=data,
+        epsilon_modes=float(epsilon_modes),
+        delta=delta,
+        h=h,
+        rng=rng,
+        k_est=k_est,
+        clip_multiplier=float(clip_multiplier),
+        m=m,
+        kappa_init=DEFAULT_KAPPA_INIT,
+        init_epsilon_frac=DEFAULT_INIT_EPSILON_FRAC,
+        eta=DEFAULT_ETA,
+        beta_dap=DEFAULT_BETA_DAP,
+        c_rho=DEFAULT_C_RHO,
+        dap_score_multiplier=DEFAULT_DAP_SCORE_MULTIPLIER,
+        dap_grid_multiplier=float(dap_grid_multiplier),
+        R=DEFAULT_R,
+        candidate_points=DEFAULT_CANDIDATE_POINTS,
+    )
+
+
+def plot_subsample_effect_grid(
+    results_by_n,
+    subsample_sizes,
+    x_key,
+    metric_key,
+    x_label,
+    y_label,
+    title_prefix,
+    out_path,
+    log_x=True,
+):
+    fig, axes = plt.subplots(2, 2, figsize=(10, 8), sharey=True)
+    axes = axes.flatten()
+
+    for ax, n_sub in zip(axes, subsample_sizes):
+        stats_list = results_by_n.get(n_sub, [])
+        if not stats_list:
+            ax.set_visible(False)
+            continue
+
+        xs = [r[x_key] for r in stats_list]
+        ys = [r[f"mean_{metric_key}"] for r in stats_list]
+        yerr = [r[f"se_{metric_key}"] for r in stats_list]
+
+        ax.errorbar(
+            xs,
+            ys,
+            yerr=yerr,
+            marker="o",
+            linestyle="-",
+            linewidth=2,
+            markersize=6,
+            capsize=3,
+        )
+        if log_x:
+            ax.set_xscale("log")
+        ax.set_title(f"n = {n_sub}")
+        ax.grid(True, alpha=0.4)
+
+    axes[0].set_ylabel(y_label)
+    axes[2].set_ylabel(y_label)
+    axes[2].set_xlabel(x_label)
+    axes[3].set_xlabel(x_label)
+
+    fig.suptitle(title_prefix, y=0.98)
+    plt.tight_layout(rect=[0, 0, 1, 0.96])
+    plt.savefig(out_path, dpi=120)
+    plt.show()
+    print(f"[saved] {title_prefix} -> {out_path}")
+
 
 # ---------------------------------------------------------------------
-# 1) Mean Shift baseline (non-private) on base dataset (n=base_n_samples)
-#    FIX: compute Silverman bandwidth ONCE and reuse
+# Base bandwidth
 # ---------------------------------------------------------------------
 h_base = silverman_bandwidth(X)
 
+# ---------------------------------------------------------------------
+# 1) Mean Shift baseline
+# ---------------------------------------------------------------------
 rng_ms = np.random.default_rng(base_rng_seed)
 (raw_ms_modes, ms_time) = timed(
     mean_shift,
     X,
     T=ms_T,
-    bandwidth=h_base,   # <-- reuse
+    bandwidth=h_base,
     p=ms_p,
     seed=rng_ms,
 )
@@ -128,31 +259,27 @@ ms_merged_modes = merge_modes_agglomerative(
     random_state=base_rng_seed,
 )
 
-# Assign points to nearest MS centroid
 dists_ms = np.linalg.norm(X[:, None, :] - ms_merged_modes[None, :, :], axis=2)
 labels_ms = np.argmin(dists_ms, axis=1)
 labels_ms = relabel_clusters(y_true, labels_ms, merge_n_clusters)
 
 # ---------------------------------------------------------------------
-# 2) DP-GRAMS-C: private modes + deterministic nearest-center labels
-#    on base dataset (n=base_n_samples)
+# 2) DP-GRAMS-C
 # ---------------------------------------------------------------------
 rng_dpms = np.random.default_rng(base_rng_seed)
 (modes_dpms, labels_dpms), dpms_time = timed(
-    dpms_private,
+    run_dpgrams_c_blobs,
     data=X,
     epsilon_modes=1.0,
-    delta=delta,
-    p_seed=p_seed,
+    h=h_base,
     rng=rng_dpms,
     k_est=merge_n_clusters,
-    bandwidth_multiplier=1.0,   # keeps Silverman as base bandwidth in dpms_private
-    clip_multiplier=1.0,        # baseline C*
+    clip_multiplier=DEFAULT_CLIP_MULTIPLIER,
 )
 labels_dpms = relabel_clusters(y_true, labels_dpms, merge_n_clusters)
 
 # ---------------------------------------------------------------------
-# 3) Non-private KMeans on base dataset
+# 3) Non-private KMeans
 # ---------------------------------------------------------------------
 kmeans = KMeans(
     n_clusters=merge_n_clusters,
@@ -164,20 +291,15 @@ modes_km = kmeans.cluster_centers_
 labels_km = relabel_clusters(y_true, labels_km, merge_n_clusters)
 
 # ---------------------------------------------------------------------
-# 4) DP-KMeans (diffprivlib) on base dataset
+# 4) DP-KMeans
 # ---------------------------------------------------------------------
-dp_kmeans = DPKMeans(
-    n_clusters=merge_n_clusters,
-    epsilon=1.0,
-    random_state=base_rng_seed,
+(dp_kmeans, dpkm_time) = timed(
+    fit_dpkmeans,
+    X,
+    1.0,
+    base_rng_seed,
+    merge_n_clusters,
 )
-try:
-    (_, dpkm_time) = timed(dp_kmeans.fit, X)
-except ValueError:
-    mins = X.min(axis=0)
-    maxs = X.max(axis=0)
-    (_, dpkm_time) = timed(dp_kmeans.fit, X, bounds=(mins, maxs))
-
 labels_dpkm = (
     dp_kmeans.labels_.astype(int)
     if hasattr(dp_kmeans, "labels_")
@@ -187,7 +309,7 @@ modes_dpkm = dp_kmeans.cluster_centers_
 labels_dpkm = relabel_clusters(y_true, labels_dpkm, merge_n_clusters)
 
 # ---------------------------------------------------------------------
-# Aggregate metrics for all methods (base dataset)
+# Aggregate metrics
 # ---------------------------------------------------------------------
 algorithms = ["MS Clustering", "DP-GRAMS-C", "KMeans", "DP-KMeans"]
 labels_list = [labels_ms, labels_dpms, labels_km, labels_dpkm]
@@ -200,11 +322,10 @@ mse_centroids = {}
 for alg, lbls, modes in zip(algorithms, labels_list, modes_list):
     ari, nmi = compute_metrics(y_true, lbls)
     metrics[alg] = (ari, nmi)
-    modes_scaled = scaler.transform(modes)  # standardized space MSE
-    mse_centroids[alg] = mode_matching_mse(true_means_scaled.copy(), modes_scaled.copy())
+    mse_centroids[alg] = mode_matching_mse(true_means_scaled.copy(), modes.copy())
 
 # ---------------------------------------------------------------------
-# Save base metrics to CSV and TXT
+# Save base metrics
 # ---------------------------------------------------------------------
 base_metrics_csv = os.path.join(results_dir, f"clustering_metrics_base_n{base_n_samples}.csv")
 with open(base_metrics_csv, "w", newline="") as f:
@@ -217,6 +338,15 @@ with open(base_metrics_csv, "w", newline="") as f:
 base_metrics_txt = os.path.join(results_dir, f"clustering_metrics_base_n{base_n_samples}.txt")
 with open(base_metrics_txt, "w") as f:
     f.write(f"Silverman bandwidth h_base = {float(h_base):.8f}\n")
+    f.write("All clustering and MSE are in standardized feature space.\n")
+    f.write("DP-GRAMS-C candidate_points = None; default public DAP grid is used.\n")
+    f.write(f"DP-GRAMS-C clip_multiplier = {DEFAULT_CLIP_MULTIPLIER}\n")
+    f.write(f"DP-GRAMS-C kappa_init = {DEFAULT_KAPPA_INIT}\n")
+    f.write(f"DP-GRAMS-C init_epsilon_frac = {DEFAULT_INIT_EPSILON_FRAC}\n")
+    f.write(f"DP-GRAMS-C c_rho = {DEFAULT_C_RHO}\n")
+    f.write(f"DP-GRAMS-C dap_score_multiplier = {DEFAULT_DAP_SCORE_MULTIPLIER}\n")
+    f.write(f"DP-GRAMS-C dap_grid_multiplier = {DEFAULT_DAP_GRID_MULTIPLIER}\n")
+    f.write(f"DP-GRAMS-C R = {DEFAULT_R}\n\n")
     for alg, rt in zip(algorithms, runtimes):
         ari, nmi = metrics[alg]
         f.write(
@@ -231,7 +361,7 @@ for alg, rt in zip(algorithms, runtimes):
     print(f"{alg:<14} {ari:6.3f} {nmi:6.3f} {mse_centroids[alg]:14.6f} {rt:12.4f}")
 
 # ---------------------------------------------------------------------
-# Visualization of clusterings 
+# Visualization
 # ---------------------------------------------------------------------
 X_2d = X
 true_means_2d = true_means
@@ -305,8 +435,7 @@ plt.show()
 print("Clustering comparison plot saved to:", save_path_clusters)
 
 # ---------------------------------------------------------------------
-# Privacy-utility curves across n: DP-GRAMS-C vs DP-KMeans
-# 2x2 grid for the 4 n values, for each metric.
+# Privacy-utility across n
 # ---------------------------------------------------------------------
 metrics_names = ["ARI", "NMI", "MSE"]
 
@@ -316,8 +445,8 @@ dpms_err_multi = {n_samp: {m: [] for m in metrics_names} for n_samp in n_samples
 dpkm_err_multi = {n_samp: {m: [] for m in metrics_names} for n_samp in n_samples_list_privacy}
 dpms_time_mean_multi = {n_samp: [] for n_samp in n_samples_list_privacy}
 dpkm_time_mean_multi = {n_samp: [] for n_samp in n_samples_list_privacy}
-dpms_time_std_multi = {n_samp: [] for n_samp in n_samples_list_privacy}
-dpkm_time_std_multi = {n_samp: [] for n_samp in n_samples_list_privacy}
+dpms_time_se_multi = {n_samp: [] for n_samp in n_samples_list_privacy}
+dpkm_time_se_multi = {n_samp: [] for n_samp in n_samples_list_privacy}
 
 privacy_csv = os.path.join(results_dir, "privacy_utility_metrics_multi_n.csv")
 with open(privacy_csv, "w", newline="") as f:
@@ -328,14 +457,22 @@ with open(privacy_csv, "w", newline="") as f:
             "Eps_modes",
             "Algorithm",
             "ARI",
-            "Std_ARI",
+            "SE_ARI",
             "NMI",
-            "Std_NMI",
+            "SE_NMI",
             "MSE",
-            "Std_MSE",
+            "SE_MSE",
             "Mean_Runtime(s)",
-            "Std_Runtime(s)",
+            "SE_Runtime(s)",
             "Silverman_h",
+            "standardized_features",
+            "dpgrams_c_clip_multiplier",
+            "dpgrams_c_kappa_init",
+            "dpgrams_c_init_epsilon_frac",
+            "dpgrams_c_c_rho",
+            "dpgrams_c_dap_score_multiplier",
+            "dpgrams_c_dap_grid_multiplier",
+            "dpgrams_c_candidate_points",
         ]
     )
 
@@ -348,46 +485,39 @@ with open(privacy_csv, "w", newline="") as f:
         seed_n = base_rng_seed + 1000 * (idx_n + 1)
         Xn_raw, yn = make_blobs(
             n_samples=n_samp,
-            centers=n_centers,
+            centers=blob_centers,
             cluster_std=cluster_std,
             random_state=seed_n,
         )
 
-        # FIX: compute Silverman bandwidth ONCE per dataset
-        h_n = silverman_bandwidth(Xn_raw)
-
         scaler_n = StandardScaler()
-        Xn_scaled = scaler_n.fit_transform(Xn_raw)
-        true_means_scaled_n = np.array(
-            [Xn_scaled[yn == c].mean(axis=0) for c in np.unique(yn)]
-        )
+        Xn = scaler_n.fit_transform(Xn_raw)
+        h_n = silverman_bandwidth(Xn)
+        true_means_n = np.array([Xn[yn == c].mean(axis=0) for c in np.unique(yn)])
 
-        for eps_idx, eps in enumerate(eps_modes_list):
-            # --- DP-GRAMS-C ---
+        for eps in eps_modes_list:
+            # DP-GRAMS-C
             ari_list_dpms, nmi_list_dpms, mse_list_dpms, time_list_dpms = [], [], [], []
 
             for run in range(n_runs):
                 rng_run = np.random.default_rng(
-                    base_rng_seed + idx_n * 10000 + eps_idx * 1000 + run
+                    base_rng_seed + idx_n * 10000 + int(100 * eps) * 100 + run
                 )
                 t0 = time.time()
-                modes_dpms_run, labels_dpms_run = dpms_private(
-                    data=Xn_raw,
+                modes_dpms_run, labels_dpms_run = run_dpgrams_c_blobs(
+                    data=Xn,
                     epsilon_modes=eps,
-                    delta=delta,
-                    p_seed=p_seed,
+                    h=h_n,
                     rng=rng_run,
-                    k_est=merge_n_clusters,     # you said this is known/intentional
-                    bandwidth_multiplier=1.0,   # keep Silverman baseline
-                    clip_multiplier=1.0,
+                    k_est=merge_n_clusters,
+                    clip_multiplier=DEFAULT_CLIP_MULTIPLIER,
                 )
                 t_dpms = time.time() - t0
                 time_list_dpms.append(t_dpms)
 
                 labels_dpms_run = relabel_clusters(yn, labels_dpms_run, merge_n_clusters)
                 run_ari, run_nmi = compute_metrics(yn, labels_dpms_run)
-                modes_scaled_run = scaler_n.transform(modes_dpms_run)
-                run_mse = mode_matching_mse(true_means_scaled_n.copy(), modes_scaled_run.copy())
+                run_mse = mode_matching_mse(true_means_n.copy(), modes_dpms_run.copy())
 
                 ari_list_dpms.append(run_ari)
                 nmi_list_dpms.append(run_nmi)
@@ -401,53 +531,56 @@ with open(privacy_csv, "w", newline="") as f:
             dpms_metrics_multi[n_samp]["ARI"].append(float(ari_arr.mean()))
             dpms_metrics_multi[n_samp]["NMI"].append(float(nmi_arr.mean()))
             dpms_metrics_multi[n_samp]["MSE"].append(float(mse_arr.mean()))
-            dpms_err_multi[n_samp]["ARI"].append(float(ari_arr.std(ddof=1)))
-            dpms_err_multi[n_samp]["NMI"].append(float(nmi_arr.std(ddof=1)))
-            dpms_err_multi[n_samp]["MSE"].append(float(mse_arr.std(ddof=1)))
+            dpms_err_multi[n_samp]["ARI"].append(standard_error(ari_arr))
+            dpms_err_multi[n_samp]["NMI"].append(standard_error(nmi_arr))
+            dpms_err_multi[n_samp]["MSE"].append(standard_error(mse_arr))
             dpms_time_mean_multi[n_samp].append(float(t_arr.mean()))
-            dpms_time_std_multi[n_samp].append(float(t_arr.std(ddof=1)))
+            dpms_time_se_multi[n_samp].append(standard_error(t_arr))
 
             writer.writerow(
                 [
                     n_samp, eps, "DP-GRAMS-C",
-                    float(ari_arr.mean()), float(ari_arr.std(ddof=1)),
-                    float(nmi_arr.mean()), float(nmi_arr.std(ddof=1)),
-                    float(mse_arr.mean()), float(mse_arr.std(ddof=1)),
-                    float(t_arr.mean()), float(t_arr.std(ddof=1)),
+                    float(ari_arr.mean()), standard_error(ari_arr),
+                    float(nmi_arr.mean()), standard_error(nmi_arr),
+                    float(mse_arr.mean()), standard_error(mse_arr),
+                    float(t_arr.mean()), standard_error(t_arr),
                     float(h_n),
+                    True,
+                    DEFAULT_CLIP_MULTIPLIER,
+                    DEFAULT_KAPPA_INIT,
+                    DEFAULT_INIT_EPSILON_FRAC,
+                    DEFAULT_C_RHO,
+                    DEFAULT_DAP_SCORE_MULTIPLIER,
+                    DEFAULT_DAP_GRID_MULTIPLIER,
+                    "None",
                 ]
             )
 
-            # --- DP-KMeans ---
+            # DP-KMeans
             ari_list_dpkm, nmi_list_dpkm, mse_list_dpkm, time_list_dpkm = [], [], [], []
 
             for run in range(n_runs):
+                seed = base_rng_seed + idx_n * 10000 + int(100 * eps) * 100 + run
                 t0 = time.time()
-                dp_kmeans_run = DPKMeans(
-                    n_clusters=merge_n_clusters,
-                    epsilon=eps,
-                    random_state=base_rng_seed + idx_n * 10000 + eps_idx * 1000 + run,
+                dp_kmeans_run = fit_dpkmeans(
+                    Xn,
+                    eps,
+                    seed,
+                    merge_n_clusters,
                 )
-                try:
-                    dp_kmeans_run.fit(Xn_raw)
-                except ValueError:
-                    mins = Xn_raw.min(axis=0)
-                    maxs = Xn_raw.max(axis=0)
-                    dp_kmeans_run.fit(Xn_raw, bounds=(mins, maxs))
                 t_dpkm = time.time() - t0
                 time_list_dpkm.append(t_dpkm)
 
                 labels_dpkm_run = (
                     dp_kmeans_run.labels_.astype(int)
                     if hasattr(dp_kmeans_run, "labels_")
-                    else dp_kmeans_run.predict(Xn_raw)
+                    else dp_kmeans_run.predict(Xn)
                 )
                 labels_dpkm_run = relabel_clusters(yn, labels_dpkm_run, merge_n_clusters)
                 modes_dpkm_run = dp_kmeans_run.cluster_centers_
 
                 run_ari, run_nmi = compute_metrics(yn, labels_dpkm_run)
-                modes_scaled_run = scaler_n.transform(modes_dpkm_run)
-                run_mse = mode_matching_mse(true_means_scaled_n.copy(), modes_scaled_run.copy())
+                run_mse = mode_matching_mse(true_means_n.copy(), modes_dpkm_run.copy())
 
                 ari_list_dpkm.append(run_ari)
                 nmi_list_dpkm.append(run_nmi)
@@ -461,20 +594,28 @@ with open(privacy_csv, "w", newline="") as f:
             dpkm_metrics_multi[n_samp]["ARI"].append(float(ari_arr.mean()))
             dpkm_metrics_multi[n_samp]["NMI"].append(float(nmi_arr.mean()))
             dpkm_metrics_multi[n_samp]["MSE"].append(float(mse_arr.mean()))
-            dpkm_err_multi[n_samp]["ARI"].append(float(ari_arr.std(ddof=1)))
-            dpkm_err_multi[n_samp]["NMI"].append(float(nmi_arr.std(ddof=1)))
-            dpkm_err_multi[n_samp]["MSE"].append(float(mse_arr.std(ddof=1)))
+            dpkm_err_multi[n_samp]["ARI"].append(standard_error(ari_arr))
+            dpkm_err_multi[n_samp]["NMI"].append(standard_error(nmi_arr))
+            dpkm_err_multi[n_samp]["MSE"].append(standard_error(mse_arr))
             dpkm_time_mean_multi[n_samp].append(float(t_arr.mean()))
-            dpkm_time_std_multi[n_samp].append(float(t_arr.std(ddof=1)))
+            dpkm_time_se_multi[n_samp].append(standard_error(t_arr))
 
             writer.writerow(
                 [
                     n_samp, eps, "DP-KMeans",
-                    float(ari_arr.mean()), float(ari_arr.std(ddof=1)),
-                    float(nmi_arr.mean()), float(nmi_arr.std(ddof=1)),
-                    float(mse_arr.mean()), float(mse_arr.std(ddof=1)),
-                    float(t_arr.mean()), float(t_arr.std(ddof=1)),
+                    float(ari_arr.mean()), standard_error(ari_arr),
+                    float(nmi_arr.mean()), standard_error(nmi_arr),
+                    float(mse_arr.mean()), standard_error(mse_arr),
+                    float(t_arr.mean()), standard_error(t_arr),
                     float(h_n),
+                    True,
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
                 ]
             )
 
@@ -483,9 +624,6 @@ print(
     f"Metrics saved to: {privacy_csv}"
 )
 
-# ---------------------------------------------------------------------
-# Privacy-utility plots: ARI, NMI, MSE (2x2 grid)
-# ---------------------------------------------------------------------
 for metric in metrics_names:
     fig, axes = plt.subplots(2, 2, figsize=(10, 8), sharex=True, sharey=True)
     axes_flat = axes.flatten()
@@ -528,7 +666,7 @@ for metric in metrics_names:
 
         ax.legend(loc="best", fontsize=8)
 
-    fig.suptitle(f"Privacy-Utility ({metric}) Tradeoff across n for Blobs Datasets", y=0.98)
+    fig.suptitle(f"Privacy-Utility ({metric}) Tradeoff across n for Blobs", y=0.98)
     plt.tight_layout(rect=[0, 0, 1, 0.95])
     out_path = os.path.join(results_dir, f"blobs_privacy_utility_{metric.lower()}_grid_multi_n.pdf")
     plt.savefig(out_path, dpi=120)
@@ -536,7 +674,7 @@ for metric in metrics_names:
     print(f"[saved] Privacy-utility 2x2 grid ({metric}) figure -> {out_path}")
 
 # ---------------------------------------------------------------------
-# Subsampling-effect for DP-GRAMS-C: C^* and m across sample sizes
+# Subsampling-effect for DP-GRAMS-C
 # ---------------------------------------------------------------------
 def dpms_hparam_single_blobs(
     n_samples,
@@ -546,33 +684,27 @@ def dpms_hparam_single_blobs(
     run,
     base_seed=12345,
 ):
-
     rs_data = base_seed + run
     X_raw_run, y_run = make_blobs(
         n_samples=n_samples,
-        centers=n_centers,
+        centers=blob_centers,
         cluster_std=cluster_std,
         random_state=rs_data,
     )
 
-    _h_run = silverman_bandwidth(X_raw_run)
-
     scaler_run = StandardScaler()
-    X_scaled_run = scaler_run.fit_transform(X_raw_run)
-    true_means_scaled_run = np.array(
-        [X_scaled_run[y_run == c].mean(axis=0) for c in np.unique(y_run)]
-    )
+    X_run = scaler_run.fit_transform(X_raw_run)
+    _h_run = silverman_bandwidth(X_run)
+    true_means_run = np.array([X_run[y_run == c].mean(axis=0) for c in np.unique(y_run)])
 
     rng_dp = np.random.default_rng(base_seed + 1000 + run)
     t0 = time.time()
-    modes_dpms_run, labels_dpms_run = dpms_private(
-        data=X_raw_run,
+    modes_dpms_run, labels_dpms_run = run_dpgrams_c_blobs(
+        data=X_run,
         epsilon_modes=epsilon_modes,
-        delta=delta,
-        p_seed=p_seed,
+        h=_h_run,
         rng=rng_dp,
-        k_est=merge_n_clusters,      # known true k (your choice)
-        bandwidth_multiplier=1.0,    # Silverman baseline
+        k_est=merge_n_clusters,
         clip_multiplier=clip_multiplier,
         m=m,
     )
@@ -584,31 +716,26 @@ def dpms_hparam_single_blobs(
     labels_dpms_run = relabel_clusters(y_run, labels_dpms_run, merge_n_clusters)
     ari, nmi = compute_metrics(y_run, labels_dpms_run)
 
-    modes_scaled_run = scaler_run.transform(modes_dpms_run)
-    mse = mode_matching_mse(true_means_scaled_run.copy(), modes_scaled_run.copy())
+    mse = mode_matching_mse(true_means_run.copy(), modes_dpms_run.copy())
+
     return float(ari), float(nmi), float(mse), float(runtime)
 
-def subsampling_effect_clip_grid_blobs(
-    subsample_sizes,
-    clip_values,
-    epsilon_modes,
-    n_reps,
-    base_seed=23456,
-):
+
+def subsampling_effect_clip_grid():
     results_by_n = {}
-    for n_sub in subsample_sizes:
-        print(f"\n[Subsample-effect][C*][blobs] n_sub={n_sub}, eps_modes={epsilon_modes}")
+
+    for n_sub in n_samples_list_privacy:
+        print(f"\n[subsample-effect][blobs][C*] n={n_sub}")
         stats_list = []
-        for cm in clip_values:
+        for cm in clip_grid_subsample:
             ari_vals, nmi_vals, mse_vals, time_vals = [], [], [], []
-            for run in range(n_reps):
+            for run in range(n_runs_subsample_effect):
                 ari, nmi, mse, rt = dpms_hparam_single_blobs(
                     n_samples=n_sub,
-                    epsilon_modes=epsilon_modes,
+                    epsilon_modes=epsilon_subsample_effect,
                     clip_multiplier=cm,
                     m=None,
                     run=run + int(1000 * cm),
-                    base_seed=base_seed,
                 )
                 ari_vals.append(ari)
                 nmi_vals.append(nmi)
@@ -620,48 +747,41 @@ def subsampling_effect_clip_grid_blobs(
             mse_vals = np.array(mse_vals, dtype=float)
             time_vals = np.array(time_vals, dtype=float)
 
-            stats_list.append(
-                {
-                    "clip_multiplier": float(cm),
-                    "mean_ari": float(np.nanmean(ari_vals)),
-                    "std_ari": float(np.nanstd(ari_vals, ddof=1)),
-                    "mean_nmi": float(np.nanmean(nmi_vals)),
-                    "std_nmi": float(np.nanstd(nmi_vals, ddof=1)),
-                    "mean_mse": float(np.nanmean(mse_vals)),
-                    "std_mse": float(np.nanstd(mse_vals, ddof=1)),
-                    "mean_time": float(np.nanmean(time_vals)),
-                    "std_time": float(np.nanstd(time_vals, ddof=1)),
-                }
-            )
+            stats_list.append({
+                "clip_multiplier": float(cm),
+                "mean_ari": float(np.nanmean(ari_vals)),
+                "se_ari": standard_error(ari_vals),
+                "mean_nmi": float(np.nanmean(nmi_vals)),
+                "se_nmi": standard_error(nmi_vals),
+                "mean_mse": float(np.nanmean(mse_vals)),
+                "se_mse": standard_error(mse_vals),
+                "mean_time": float(np.nanmean(time_vals)),
+                "se_time": standard_error(time_vals),
+            })
 
         stats_list.sort(key=lambda r: r["clip_multiplier"])
         results_by_n[n_sub] = stats_list
+
     return results_by_n
 
-def subsampling_effect_m_grid_blobs(
-    subsample_sizes,
-    m_frac_grid,
-    epsilon_modes,
-    clip_multiplier_fixed,
-    n_reps,
-    base_seed=34567,
-):
+
+def subsampling_effect_m_grid():
     results_by_n = {}
-    for n_sub in subsample_sizes:
-        print(f"\n[Subsample-effect][m][blobs] n_sub={n_sub}, eps_modes={epsilon_modes}, C*={clip_multiplier_fixed}")
-        m_grid = sorted(set(max(1, int(frac * n_sub)) for frac in m_frac_grid))
+
+    for n_sub in n_samples_list_privacy:
+        print(f"\n[subsample-effect][blobs][m] n={n_sub}")
+        m_grid = sorted(set(max(1, int(frac * n_sub)) for frac in m_frac_grid_subsample))
         stats_list = []
 
         for m_val in m_grid:
             ari_vals, nmi_vals, mse_vals, time_vals = [], [], [], []
-            for run in range(n_reps):
+            for run in range(n_runs_subsample_effect):
                 ari, nmi, mse, rt = dpms_hparam_single_blobs(
                     n_samples=n_sub,
-                    epsilon_modes=epsilon_modes,
-                    clip_multiplier=clip_multiplier_fixed,
+                    epsilon_modes=epsilon_subsample_effect,
+                    clip_multiplier=DEFAULT_CLIP_MULTIPLIER,
                     m=int(m_val),
                     run=run + int(10 * m_val),
-                    base_seed=base_seed,
                 )
                 ari_vals.append(ari)
                 nmi_vals.append(nmi)
@@ -673,221 +793,120 @@ def subsampling_effect_m_grid_blobs(
             mse_vals = np.array(mse_vals, dtype=float)
             time_vals = np.array(time_vals, dtype=float)
 
-            stats_list.append(
-                {
-                    "m": int(m_val),
-                    "mean_ari": float(np.nanmean(ari_vals)),
-                    "std_ari": float(np.nanstd(ari_vals, ddof=1)),
-                    "mean_nmi": float(np.nanmean(nmi_vals)),
-                    "std_nmi": float(np.nanstd(nmi_vals, ddof=1)),
-                    "mean_mse": float(np.nanmean(mse_vals)),
-                    "std_mse": float(np.nanstd(mse_vals, ddof=1)),
-                    "mean_time": float(np.nanmean(time_vals)),
-                    "std_time": float(np.nanstd(time_vals, ddof=1)),
-                }
-            )
+            stats_list.append({
+                "m": int(m_val),
+                "mean_ari": float(np.nanmean(ari_vals)),
+                "se_ari": standard_error(ari_vals),
+                "mean_nmi": float(np.nanmean(nmi_vals)),
+                "se_nmi": standard_error(nmi_vals),
+                "mean_mse": float(np.nanmean(mse_vals)),
+                "se_mse": standard_error(mse_vals),
+                "mean_time": float(np.nanmean(time_vals)),
+                "se_time": standard_error(time_vals),
+            })
 
         stats_list.sort(key=lambda r: r["m"])
         results_by_n[n_sub] = stats_list
+
     return results_by_n
 
-def plot_subsample_effect_grid(
-    results_by_n,
-    subsample_sizes,
-    x_key,
-    metric_key,
-    x_label,
-    y_label,
-    title_prefix,
-    out_path,
-    log_x=True,
-):
-    fig, axes = plt.subplots(2, 2, figsize=(10, 8), sharey=True)
-    axes = axes.flatten()
 
-    for ax, n_sub in zip(axes, subsample_sizes):
-        stats_list = results_by_n.get(n_sub, [])
-        if not stats_list:
-            ax.set_visible(False)
-            continue
-
-        xs = [r[x_key] for r in stats_list]
-        ys = [r[f"mean_{metric_key}"] for r in stats_list]
-        yerr = [r[f"std_{metric_key}"] for r in stats_list]
-
-        ax.errorbar(
-            xs, ys, yerr=yerr,
-            marker="o", linestyle="-",
-            linewidth=2, markersize=6,
-            capsize=3,
-        )
-        if log_x:
-            ax.set_xscale("log")
-        ax.set_title(f"n = {n_sub}")
-        ax.grid(True, alpha=0.4)
-
-    axes[0].set_ylabel(y_label)
-    axes[2].set_ylabel(y_label)
-    axes[2].set_xlabel(x_label)
-    axes[3].set_xlabel(x_label)
-
-    fig.suptitle(title_prefix, y=0.98)
-    plt.tight_layout(rect=[0, 0, 1, 0.96])
-    plt.savefig(out_path, dpi=120)
-    plt.show()
-    print(f"[saved] {title_prefix} -> {out_path}")
-
-print(
-    "\n[Subsampling-effect] Starting DP-GRAMS-C subsampling-effect experiments on blobs..."
-)
-print(
-    f"Subsample sizes: {n_samples_list_privacy}, runs per configuration: {n_runs_subsample_effect}"
-)
-
-clip_results_by_n = subsampling_effect_clip_grid_blobs(
-    subsample_sizes=n_samples_list_privacy,
-    clip_values=clip_grid_subsample,
-    epsilon_modes=epsilon_subsample_effect,
-    n_reps=n_runs_subsample_effect,
-    base_seed=34567,
-)
-
+clip_results_by_n = subsampling_effect_clip_grid()
 clip_txt_path = os.path.join(results_dir, "blobs_dpgrams_c_subsample_effect_clip_stats.txt")
 with open(clip_txt_path, "w") as f:
     for n_sub in n_samples_list_privacy:
-        f.write(f"=== Subsample n = {n_sub} ===\n")
-        header = (
-            f"{'clip_mult':>10} | {'mean_ari':>9} | {'std_ari':>8} | "
-            f"{'mean_nmi':>9} | {'std_nmi':>8} | "
-            f"{'mean_mse':>10} | {'std_mse':>9} | "
-            f"{'mean_t':>9} | {'std_t':>8}\n"
-        )
-        f.write(header)
-        f.write("-" * len(header) + "\n")
-        for r in clip_results_by_n.get(n_sub, []):
-            line = (
-                f"{r['clip_multiplier']:10.3f} | "
-                f"{r['mean_ari']:9.4f} | {r['std_ari']:8.4f} | "
-                f"{r['mean_nmi']:9.4f} | {r['std_nmi']:8.4f} | "
-                f"{r['mean_mse']:10.4f} | {r['std_mse']:9.4f} | "
-                f"{r['mean_time']:9.4f} | {r['std_time']:8.4f}\n"
+        f.write(f"=== n = {n_sub} ===\n")
+        for r in clip_results_by_n[n_sub]:
+            f.write(
+                f"C*={r['clip_multiplier']:.3f}, "
+                f"ARI={r['mean_ari']:.4f}±{r['se_ari']:.4f}, "
+                f"NMI={r['mean_nmi']:.4f}±{r['se_nmi']:.4f}, "
+                f"MSE={r['mean_mse']:.4f}±{r['se_mse']:.4f}, "
+                f"time={r['mean_time']:.4f}±{r['se_time']:.4f}\n"
             )
-            f.write(line)
         f.write("\n")
-print(f"[saved] Blobs: C^* subsampling-effect stats -> {clip_txt_path}")
+print(f"[saved] Clip subsampling-effect stats -> {clip_txt_path}")
 
-clip_ari_grid_path = os.path.join(results_dir, "blobs_dpgrams_c_subsample_effect_clip_ari_grid.pdf")
 plot_subsample_effect_grid(
-    results_by_n=clip_results_by_n,
-    subsample_sizes=n_samples_list_privacy,
+    clip_results_by_n,
+    n_samples_list_privacy,
     x_key="clip_multiplier",
     metric_key="ari",
     x_label=r"Clip Multiplier ($C^*$)",
     y_label="ARI",
-    title_prefix="ARI vs $C^*$ across n for Blobs Datasets",
-    out_path=clip_ari_grid_path,
+    title_prefix="Blobs: ARI vs $C^*$ across n",
+    out_path=os.path.join(results_dir, "blobs_dpgrams_c_subsample_effect_clip_ari_grid.pdf"),
     log_x=True,
 )
-
-clip_nmi_grid_path = os.path.join(results_dir, "blobs_dpgrams_c_subsample_effect_clip_nmi_grid.pdf")
 plot_subsample_effect_grid(
-    results_by_n=clip_results_by_n,
-    subsample_sizes=n_samples_list_privacy,
+    clip_results_by_n,
+    n_samples_list_privacy,
     x_key="clip_multiplier",
     metric_key="nmi",
     x_label=r"Clip Multiplier ($C^*$)",
     y_label="NMI",
-    title_prefix="NMI vs $C^*$ across n for Blobs Datasets",
-    out_path=clip_nmi_grid_path,
+    title_prefix="Blobs: NMI vs $C^*$ across n",
+    out_path=os.path.join(results_dir, "blobs_dpgrams_c_subsample_effect_clip_nmi_grid.pdf"),
     log_x=True,
 )
-
-clip_mse_grid_path = os.path.join(results_dir, "blobs_dpgrams_c_subsample_effect_clip_mse_grid.pdf")
 plot_subsample_effect_grid(
-    results_by_n=clip_results_by_n,
-    subsample_sizes=n_samples_list_privacy,
+    clip_results_by_n,
+    n_samples_list_privacy,
     x_key="clip_multiplier",
     metric_key="mse",
     x_label=r"Clip Multiplier ($C^*$)",
     y_label="Centroid MSE",
-    title_prefix="MSE vs $C^*$ across n for Blobs Datasets",
-    out_path=clip_mse_grid_path,
+    title_prefix="Blobs: MSE vs $C^*$ across n",
+    out_path=os.path.join(results_dir, "blobs_dpgrams_c_subsample_effect_clip_mse_grid.pdf"),
     log_x=True,
 )
 
-m_results_by_n = subsampling_effect_m_grid_blobs(
-    subsample_sizes=n_samples_list_privacy,
-    m_frac_grid=m_frac_grid_subsample,
-    epsilon_modes=epsilon_subsample_effect,
-    clip_multiplier_fixed=1.0,
-    n_reps=n_runs_subsample_effect,
-    base_seed=45678,
-)
-
+m_results_by_n = subsampling_effect_m_grid()
 m_txt_path = os.path.join(results_dir, "blobs_dpgrams_c_subsample_effect_minibatch_stats.txt")
 with open(m_txt_path, "w") as f:
     for n_sub in n_samples_list_privacy:
-        f.write(f"=== Subsample n = {n_sub} ===\n")
-        header = (
-            f"{'m':>8} | {'mean_ari':>9} | {'std_ari':>8} | "
-            f"{'mean_nmi':>9} | {'std_nmi':>8} | "
-            f"{'mean_mse':>10} | {'std_mse':>9} | "
-            f"{'mean_t':>9} | {'std_t':>8}\n"
-        )
-        f.write(header)
-        f.write("-" * len(header) + "\n")
-        for r in m_results_by_n.get(n_sub, []):
-            line = (
-                f"{r['m']:8d} | "
-                f"{r['mean_ari']:9.4f} | {r['std_ari']:8.4f} | "
-                f"{r['mean_nmi']:9.4f} | {r['std_nmi']:8.4f} | "
-                f"{r['mean_mse']:10.4f} | {r['std_mse']:9.4f} | "
-                f"{r['mean_time']:9.4f} | {r['std_time']:8.4f}\n"
+        f.write(f"=== n = {n_sub} ===\n")
+        for r in m_results_by_n[n_sub]:
+            f.write(
+                f"m={r['m']}, "
+                f"ARI={r['mean_ari']:.4f}±{r['se_ari']:.4f}, "
+                f"NMI={r['mean_nmi']:.4f}±{r['se_nmi']:.4f}, "
+                f"MSE={r['mean_mse']:.4f}±{r['se_mse']:.4f}, "
+                f"time={r['mean_time']:.4f}±{r['se_time']:.4f}\n"
             )
-            f.write(line)
         f.write("\n")
-print(f"[saved] Blobs: Minibatch subsampling-effect stats -> {m_txt_path}")
+print(f"[saved] Minibatch subsampling-effect stats -> {m_txt_path}")
 
-m_ari_grid_path = os.path.join(results_dir, "blobs_dpgrams_c_subsample_effect_m_ari_grid.pdf")
 plot_subsample_effect_grid(
-    results_by_n=m_results_by_n,
-    subsample_sizes=n_samples_list_privacy,
+    m_results_by_n,
+    n_samples_list_privacy,
     x_key="m",
     metric_key="ari",
     x_label="Minibatch size m",
     y_label="ARI",
-    title_prefix="ARI vs m across n for Blobs Datasets",
-    out_path=m_ari_grid_path,
+    title_prefix="Blobs: ARI vs m across n",
+    out_path=os.path.join(results_dir, "blobs_dpgrams_c_subsample_effect_m_ari_grid.pdf"),
     log_x=True,
 )
-
-m_nmi_grid_path = os.path.join(results_dir, "blobs_dpgrams_c_subsample_effect_m_nmi_grid.pdf")
 plot_subsample_effect_grid(
-    results_by_n=m_results_by_n,
-    subsample_sizes=n_samples_list_privacy,
+    m_results_by_n,
+    n_samples_list_privacy,
     x_key="m",
     metric_key="nmi",
     x_label="Minibatch size m",
     y_label="NMI",
-    title_prefix="NMI vs m across n for Blobs Datasets",
-    out_path=m_nmi_grid_path,
+    title_prefix="Blobs: NMI vs m across n",
+    out_path=os.path.join(results_dir, "blobs_dpgrams_c_subsample_effect_m_nmi_grid.pdf"),
     log_x=True,
 )
-
-m_mse_grid_path = os.path.join(results_dir, "blobs_dpgrams_c_subsample_effect_m_mse_grid.pdf")
 plot_subsample_effect_grid(
-    results_by_n=m_results_by_n,
-    subsample_sizes=n_samples_list_privacy,
+    m_results_by_n,
+    n_samples_list_privacy,
     x_key="m",
     metric_key="mse",
     x_label="Minibatch size m",
     y_label="Centroid MSE",
-    title_prefix="MSE vs m across n for Blobs Datasets",
-    out_path=m_mse_grid_path,
+    title_prefix="Blobs: MSE vs m across n",
+    out_path=os.path.join(results_dir, "blobs_dpgrams_c_subsample_effect_m_mse_grid.pdf"),
     log_x=True,
-)
-
-print(
-    "\nAll blobs experiments completed (base clustering, multi-n privacy-utility 2x2 grids, and subsampling-effect). "
-    f"Results in: {results_dir}"
 )

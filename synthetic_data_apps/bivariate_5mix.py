@@ -18,7 +18,16 @@ from main_scripts.bandwidth import silverman_bandwidth
 from main_scripts.mode_matching_mse import mode_matching_mse
 
 # ---------------------------------------------------------------------
-# Plot styling 
+# Experiment-wide DP-GRAMS defaults
+# ---------------------------------------------------------------------
+
+DEFAULT_CLIP_MULTIPLIER = 0.5
+DEFAULT_KAPPA_INIT = 4
+DEFAULT_INIT_EPSILON_FRAC = 0.5
+DEFAULT_ETA = 1
+
+# ---------------------------------------------------------------------
+# Plot styling
 # ---------------------------------------------------------------------
 sns.set_context("talk")
 sns.set_style("white")
@@ -40,6 +49,14 @@ def save_text(path, text):
     ensure_dir(os.path.dirname(path))
     with open(path, "w") as f:
         f.write(text)
+
+
+def standard_error(values):
+    arr = np.asarray(values, dtype=float)
+    arr = arr[np.isfinite(arr)]
+    if arr.size <= 1:
+        return 0.0
+    return float(np.std(arr, ddof=1) / math.sqrt(arr.size))
 
 # ---------------------------------------------------------------------
 # Data generation: 5-component bivariate t mixture
@@ -80,10 +97,127 @@ def make_data(n_samples, seed):
     return data, true_modes, h
 
 # ---------------------------------------------------------------------
-# Visualization: single-run density + modes
+# Full-data MS init helper + DP-GRAMS helper
 # ---------------------------------------------------------------------
 
-def contour_plot_single(data, true_modes, ms_modes, dp_modes, results_dir):
+def run_mean_shift_full_data_init(
+    data,
+    h,
+    ms_T,
+):
+    """
+    Run ordinary non-private mean shift using the entire dataset as the
+    initialization set. This MS baseline is epsilon-independent.
+    """
+    t0 = time.perf_counter()
+    ms_raw = mean_shift(
+        data,
+        initial_modes=data.copy(),
+        T=ms_T,
+        bandwidth=h,
+    )
+    ms_time = time.perf_counter() - t0
+    ms_est = merge_modes(ms_raw)
+    return ms_est, ms_time
+
+
+def run_dp_grams_with_dap_init(
+    data,
+    epsilon,
+    delta,
+    h,
+    dp_T=None,
+    seed=0,
+    clip_multiplier=DEFAULT_CLIP_MULTIPLIER,
+    m=None,
+    eta=DEFAULT_ETA,
+    kappa_init=DEFAULT_KAPPA_INIT,
+    init_epsilon_frac=DEFAULT_INIT_EPSILON_FRAC,
+    suppression_radius=None,
+):
+    """
+    Run DP-GRAMS with its private DAP initialization.
+
+    Returns
+    -------
+    dp_est, dp_time, h_used
+    """
+    rng_dp = np.random.default_rng(seed)
+
+    t0 = time.perf_counter()
+    h_used, dp_raw = dp_grams(
+        X=data,
+        epsilon=epsilon,
+        delta=delta,
+        T=dp_T,
+        h=h,
+        rng=rng_dp,
+        m=m,
+        clip_multiplier=clip_multiplier,
+        eta=eta,
+        kappa_init=kappa_init,
+        init_epsilon_frac=init_epsilon_frac,
+        suppression_radius=suppression_radius,
+    )
+    dp_time = time.perf_counter() - t0
+
+    dp_est = merge_modes(dp_raw)
+    return dp_est, dp_time, h_used
+
+
+def run_ms_and_dp_with_full_data_ms_init(
+    data,
+    epsilon,
+    delta,
+    h,
+    ms_T,
+    dp_T=None,
+    seed=0,
+    clip_multiplier=DEFAULT_CLIP_MULTIPLIER,
+    m=None,
+    eta=DEFAULT_ETA,
+    kappa_init=DEFAULT_KAPPA_INIT,
+    init_epsilon_frac=DEFAULT_INIT_EPSILON_FRAC,
+    suppression_radius=None,
+):
+    """
+    Run DP-GRAMS and ordinary non-private mean shift.
+
+    Mean shift starts from the full dataset and is epsilon-independent.
+
+    Returns
+    -------
+    ms_est, dp_est, ms_time, dp_time, h_used
+    """
+    dp_est, dp_time, h_used = run_dp_grams_with_dap_init(
+        data=data,
+        epsilon=epsilon,
+        delta=delta,
+        h=h,
+        dp_T=dp_T,
+        seed=seed,
+        clip_multiplier=clip_multiplier,
+        m=m,
+        eta=eta,
+        kappa_init=kappa_init,
+        init_epsilon_frac=init_epsilon_frac,
+        suppression_radius=suppression_radius,
+    )
+
+    ms_est, ms_time = run_mean_shift_full_data_init(
+        data=data,
+        h=h,
+        ms_T=ms_T,
+    )
+
+    return ms_est, dp_est, ms_time, dp_time, h_used
+
+
+# ---------------------------------------------------------------------
+# Visualization: KDE surface
+# ---------------------------------------------------------------------
+
+def kde_surface_plot(data, true_modes, results_dir):
     from mpl_toolkits.mplot3d import Axes3D  # noqa: F401
     from scipy.stats import gaussian_kde
 
@@ -99,7 +233,6 @@ def contour_plot_single(data, true_modes, ms_modes, dp_modes, results_dir):
     positions = np.vstack([xgrid.ravel(), ygrid.ravel()])
     Z = np.reshape(kde(positions), xgrid.shape)
 
-    # ---- Figure 1: 3D KDE surface + true modes ----
     fig3d = plt.figure(figsize=(8, 6))
     ax3d = fig3d.add_subplot(111, projection='3d')
     ax3d.plot_surface(xgrid, ygrid, Z, cmap='Blues', alpha=0.85, linewidth=0)
@@ -124,15 +257,33 @@ def contour_plot_single(data, true_modes, ms_modes, dp_modes, results_dir):
     ax3d.set_title("Estimated KDE Surface for 5-Modal Bivariate t-Mixture")
     if true_modes.size > 0:
         ax3d.legend(loc="upper right")
-    plt.tight_layout()
-    plt.show()
 
+    plt.tight_layout()
     outpath3d = os.path.join(results_dir, "kde_surface_3d.pdf")
     fig3d.savefig(outpath3d, dpi=120)
+    plt.show()
     print(f"[saved] 3D KDE surface plot -> {outpath3d}")
     plt.close(fig3d)
 
-    # ---- Figure 2: 2D contour + modes ----
+# ---------------------------------------------------------------------
+# Visualization: single-run contour + modes
+# ---------------------------------------------------------------------
+
+def contour_plot_single(data, true_modes, ms_modes, dp_modes, results_dir):
+    from scipy.stats import gaussian_kde
+
+    ensure_dir(results_dir)
+
+    kde = gaussian_kde(data.T)
+    x_min, x_max = data[:, 0].min() - 2, data[:, 0].max() + 2
+    y_min, y_max = data[:, 1].min() - 2, data[:, 1].max() + 2
+    xgrid, ygrid = np.meshgrid(
+        np.linspace(x_min, x_max, 200),
+        np.linspace(y_min, y_max, 200)
+    )
+    positions = np.vstack([xgrid.ravel(), ygrid.ravel()])
+    Z = np.reshape(kde(positions), xgrid.shape)
+
     fig2d, ax2d = plt.subplots(figsize=(7, 6))
     ax2d.contourf(xgrid, ygrid, Z, levels=50, cmap="Blues", alpha=0.25)
     ax2d.contour(xgrid, ygrid, Z, levels=8, colors='k', linewidths=0.5, alpha=0.5)
@@ -167,15 +318,14 @@ def contour_plot_single(data, true_modes, ms_modes, dp_modes, results_dir):
     ax2d.legend(frameon=True, loc="upper right", fontsize=11)
 
     plt.tight_layout()
-    plt.show()
-
     outpath2d = os.path.join(results_dir, "contour_modes_2d.pdf")
     fig2d.savefig(outpath2d, dpi=120)
+    plt.show()
     print(f"[saved] 2D contour + modes plot -> {outpath2d}")
     plt.close(fig2d)
 
 # ---------------------------------------------------------------------
-# Visualization: grid of runs (same KDE, different MS/DP outputs)
+# Visualization: grid of runs
 # ---------------------------------------------------------------------
 
 def contour_plot_grid(data, true_modes, ms_modes_all, dp_modes_all,
@@ -272,7 +422,11 @@ def contour_plot_grid(data, true_modes, ms_modes_all, dp_modes_all,
 
 def mse_vs_n_samples(n_samples_list, epsilon, delta, p, n_runs,
                      base_seed=42,
-                     results_dir="results/bivariate_5mix"):
+                     results_dir="results/bivariate_5mix",
+                     clip_multiplier=DEFAULT_CLIP_MULTIPLIER,
+                     kappa_init=DEFAULT_KAPPA_INIT,
+                     init_epsilon_frac=DEFAULT_INIT_EPSILON_FRAC,
+                     eta=DEFAULT_ETA):
     ms_mse_means, ms_mse_ses = [], []
     dp_mse_means, dp_mse_ses = [], []
     ms_time_means, ms_time_ses = [], []
@@ -283,26 +437,24 @@ def mse_vs_n_samples(n_samples_list, epsilon, delta, p, n_runs,
         ms_times, dp_times = [], []
 
         data, true_modes, h = make_data(n_samples, base_seed + idx)
+        ms_T = int(np.log(n_samples))
 
         for run in range(n_runs):
             run_seed = base_seed + idx * 100 + run
-            rng = np.random.default_rng(run_seed)
 
-            # Non-private mean shift baseline
-            t0 = time.perf_counter()
-            ms_raw = mean_shift(data, T=int(np.log(n_samples)),
-                                bandwidth=h, p=p, seed=rng)
-            ms_est = merge_modes(ms_raw)
-            ms_time = time.perf_counter() - t0
-
-            # DP-GRAMS
-            t0 = time.perf_counter()
-            _, dp_raw = dp_grams(
-                X=data, epsilon=epsilon, delta=delta,
-                T=None, p0=p, rng=rng, h=h
+            ms_est, dp_est, ms_time, dp_time, _ = run_ms_and_dp_with_full_data_ms_init(
+                data=data,
+                epsilon=epsilon,
+                delta=delta,
+                h=h,
+                ms_T=ms_T,
+                dp_T=None,
+                seed=run_seed,
+                clip_multiplier=clip_multiplier,
+                eta=eta,
+                kappa_init=kappa_init,
+                init_epsilon_frac=init_epsilon_frac,
             )
-            dp_est = merge_modes(dp_raw)
-            dp_time = time.perf_counter() - t0
 
             ms_mses.append(mode_matching_mse(true_modes, ms_est))
             dp_mses.append(mode_matching_mse(true_modes, dp_est))
@@ -310,13 +462,13 @@ def mse_vs_n_samples(n_samples_list, epsilon, delta, p, n_runs,
             dp_times.append(dp_time)
 
         ms_mse_means.append(float(np.mean(ms_mses)))
-        ms_mse_ses.append(float(np.std(ms_mses, ddof=1) / math.sqrt(n_runs)))
+        ms_mse_ses.append(standard_error(ms_mses))
         dp_mse_means.append(float(np.mean(dp_mses)))
-        dp_mse_ses.append(float(np.std(dp_mses, ddof=1) / math.sqrt(n_runs)))
+        dp_mse_ses.append(standard_error(dp_mses))
         ms_time_means.append(float(np.mean(ms_times)))
-        ms_time_ses.append(float(np.std(ms_times, ddof=1) / math.sqrt(n_runs)))
+        ms_time_ses.append(standard_error(ms_times))
         dp_time_means.append(float(np.mean(dp_times)))
-        dp_time_ses.append(float(np.std(dp_times, ddof=1) / math.sqrt(n_runs)))
+        dp_time_ses.append(standard_error(dp_times))
 
     ensure_dir(results_dir)
     csv_path = os.path.join(results_dir, "privacy_vs_n.csv")
@@ -343,52 +495,91 @@ def mse_vs_n_samples(n_samples_list, epsilon, delta, p, n_runs,
 def mse_vs_epsilon_for_n_samples(n_samples_list, epsilon_values,
                                  delta, p, n_runs,
                                  base_seed=42,
-                                 results_dir="results/bivariate_5mix"):
-    dp_mse_dict = {}
+                                 results_dir="results/bivariate_5mix",
+                                 clip_multiplier=DEFAULT_CLIP_MULTIPLIER,
+                                 kappa_init=DEFAULT_KAPPA_INIT,
+                                 init_epsilon_frac=DEFAULT_INIT_EPSILON_FRAC,
+                                 eta=DEFAULT_ETA):
+    """
+    Privacy-utility experiment.
+
+    Mean shift is epsilon-independent, so for each n it is computed once and
+    reused across all epsilon values. DP-GRAMS is recomputed for every epsilon
+    and run.
+    """
+    mse_dict = {}
 
     for idx, n_samples in enumerate(n_samples_list):
         data, true_modes, h = make_data(n_samples, base_seed + idx)
+        ms_T = int(np.log(n_samples))
 
-        # Baseline MS for this n
-        ms_mses = []
-        for run in range(n_runs):
-            run_seed = base_seed + idx * 100 + run
-            rng = np.random.default_rng(run_seed)
-            ms_raw = mean_shift(data, T=int(np.log(n_samples)),
-                                bandwidth=h, p=p, seed=rng)
-            ms_est = merge_modes(ms_raw)
-            ms_mses.append(mode_matching_mse(true_modes, ms_est))
-        ms_mean = float(np.mean(ms_mses))
-        ms_se = float(np.std(ms_mses, ddof=1) / math.sqrt(n_runs))
+        ms_mses_once, ms_times_once = [], []
+        for _run in range(n_runs):
+            ms_est, ms_time = run_mean_shift_full_data_init(
+                data=data,
+                h=h,
+                ms_T=ms_T,
+            )
+            ms_mses_once.append(mode_matching_mse(true_modes, ms_est))
+            ms_times_once.append(ms_time)
 
-        # DP-GRAMS across epsilon
+        ms_mean_fixed = float(np.mean(ms_mses_once))
+        ms_se_fixed = float(np.std(ms_mses_once, ddof=1) / math.sqrt(n_runs))
+        ms_time_mean_fixed = float(np.mean(ms_times_once))
+        ms_time_se_fixed = float(np.std(ms_times_once, ddof=1) / math.sqrt(n_runs))
+
+        ms_means, ms_ses = [], []
         dp_means, dp_ses = [], []
+        ms_time_means, ms_time_ses = [], []
         dp_time_means, dp_time_ses = [], []
 
         for eps_idx, eps in enumerate(epsilon_values):
-            dp_mses, dp_times = [], []
+            dp_mses = []
+            dp_times = []
 
             for run in range(n_runs):
                 run_seed = base_seed + idx * 100 + run + eps_idx * 1000
-                rng = np.random.default_rng(run_seed)
-                t0 = time.perf_counter()
-                _, dp_raw = dp_grams(
-                    X=data, epsilon=eps, delta=delta,
-                    T=None, p0=p, rng=rng, h=h)
-                dp_est = merge_modes(dp_raw)
-                dp_time = time.perf_counter() - t0
 
-                dp_mses.append(mode_matching_mse(true_modes, dp_est))
+                dp_mse, dp_time = _run_dp_grams_mse_single(
+                    data=data,
+                    true_modes=true_modes,
+                    epsilon=eps,
+                    delta=delta,
+                    h=h,
+                    T=None,
+                    m=None,
+                    clip_multiplier=clip_multiplier,
+                    eta=eta,
+                    kappa_init=kappa_init,
+                    init_epsilon_frac=init_epsilon_frac,
+                    seed=run_seed,
+                )
+
+                dp_mses.append(dp_mse)
                 dp_times.append(dp_time)
 
+            ms_means.append(ms_mean_fixed)
+            ms_ses.append(ms_se_fixed)
+            ms_time_means.append(ms_time_mean_fixed)
+            ms_time_ses.append(ms_time_se_fixed)
+
             dp_means.append(float(np.mean(dp_mses)))
-            dp_ses.append(float(np.std(dp_mses, ddof=1) / math.sqrt(n_runs)))
+            dp_ses.append(standard_error(dp_mses))
             dp_time_means.append(float(np.mean(dp_times)))
-            dp_time_ses.append(float(np.std(dp_times, ddof=1) / math.sqrt(n_runs)))
+            dp_time_ses.append(standard_error(dp_times))
 
-        dp_mse_dict[n_samples] = (ms_mean, ms_se, dp_means, dp_ses)
+        mse_dict[n_samples] = {
+            "ms_means": ms_means,
+            "ms_ses": ms_ses,
+            "dp_means": dp_means,
+            "dp_ses": dp_ses,
+            "ms_time_means": ms_time_means,
+            "ms_time_ses": ms_time_ses,
+            "dp_time_means": dp_time_means,
+            "dp_time_ses": dp_time_ses,
+        }
 
-    return dp_mse_dict
+    return mse_dict
 
 # ---------------------------------------------------------------------
 # Grid for LaTeX table: MSE + runtime over (n, epsilon)
@@ -397,7 +588,17 @@ def mse_vs_epsilon_for_n_samples(n_samples_list, epsilon_values,
 def mse_runtime_table(n_samples_list, epsilon_values,
                       delta, p, n_runs,
                       base_seed=42,
-                      results_dir="results/bivariate_5mix"):
+                      results_dir="results/bivariate_5mix",
+                      clip_multiplier=DEFAULT_CLIP_MULTIPLIER,
+                      kappa_init=DEFAULT_KAPPA_INIT,
+                      init_epsilon_frac=DEFAULT_INIT_EPSILON_FRAC,
+                      eta=DEFAULT_ETA):
+    """
+    Save MSE/runtime table over (n, epsilon).
+
+    Mean shift is epsilon-independent, so for each n it is computed once and
+    reused across all epsilon values. DP-GRAMS is recomputed for every epsilon.
+    """
     ensure_dir(results_dir)
     csv_path = os.path.join(results_dir, "mse_runtime_grid.csv")
 
@@ -413,59 +614,52 @@ def mse_runtime_table(n_samples_list, epsilon_values,
 
         for idx, n_samples in enumerate(n_samples_list):
             data, true_modes, h = make_data(n_samples, base_seed + idx)
+            ms_T = int(np.log(n_samples))
 
-            # --- MS baseline (independent of epsilon) ---
-            ms_mses, ms_times = [], []
-            for run in range(n_runs):
-                run_seed = base_seed + idx * 100 + run
-                rng = np.random.default_rng(run_seed)
-
-                t0 = time.perf_counter()
-                ms_raw = mean_shift(
-                    data,
-                    T=int(np.log(n_samples)),
-                    bandwidth=h,
-                    p=p,
-                    seed=rng
+            ms_mses_once, ms_times_once = [], []
+            for _run in range(n_runs):
+                ms_est, ms_time = run_mean_shift_full_data_init(
+                    data=data,
+                    h=h,
+                    ms_T=ms_T,
                 )
-                ms_est = merge_modes(ms_raw)
-                ms_time = time.perf_counter() - t0
+                ms_mses_once.append(mode_matching_mse(true_modes, ms_est))
+                ms_times_once.append(ms_time)
 
-                ms_mses.append(mode_matching_mse(true_modes, ms_est))
-                ms_times.append(ms_time)
+            ms_mse_mean = float(np.mean(ms_mses_once))
+            ms_mse_se = float(np.std(ms_mses_once, ddof=1) / math.sqrt(n_runs))
+            ms_time_mean = float(np.mean(ms_times_once))
+            ms_time_se = float(np.std(ms_times_once, ddof=1) / math.sqrt(n_runs))
 
-            ms_mse_mean = float(np.mean(ms_mses))
-            ms_mse_se = float(np.std(ms_mses, ddof=1) / math.sqrt(n_runs))
-            ms_time_mean = float(np.mean(ms_times))
-            ms_time_se = float(np.std(ms_times, ddof=1) / math.sqrt(n_runs))
-
-            # --- DP-GRAMS for each epsilon ---
             for eps_idx, eps in enumerate(epsilon_values):
-                dp_mses, dp_times = [], []
+                dp_mses = []
+                dp_times = []
+
                 for run in range(n_runs):
                     run_seed = base_seed + idx * 100 + run + eps_idx * 1000
-                    rng = np.random.default_rng(run_seed)
 
-                    t0 = time.perf_counter()
-                    _, dp_raw = dp_grams(
-                        X=data,
+                    dp_mse, dp_time = _run_dp_grams_mse_single(
+                        data=data,
+                        true_modes=true_modes,
                         epsilon=eps,
                         delta=delta,
+                        h=h,
                         T=None,
-                        p0=p,
-                        rng=rng,
-                        h=h
+                        m=None,
+                        clip_multiplier=clip_multiplier,
+                        eta=eta,
+                        kappa_init=kappa_init,
+                        init_epsilon_frac=init_epsilon_frac,
+                        seed=run_seed,
                     )
-                    dp_est = merge_modes(dp_raw)
-                    dp_time = time.perf_counter() - t0
 
-                    dp_mses.append(mode_matching_mse(true_modes, dp_est))
+                    dp_mses.append(dp_mse)
                     dp_times.append(dp_time)
 
                 dp_mse_mean = float(np.mean(dp_mses))
-                dp_mse_se = float(np.std(dp_mses, ddof=1) / math.sqrt(n_runs))
+                dp_mse_se = standard_error(dp_mses)
                 dp_time_mean = float(np.mean(dp_times))
-                dp_time_se = float(np.std(dp_times, ddof=1) / math.sqrt(n_runs))
+                dp_time_se = standard_error(dp_times)
 
                 writer.writerow([
                     n_samples, eps,
@@ -482,17 +676,17 @@ def mse_runtime_table(n_samples_list, epsilon_values,
 # Privacy-utility curve plotting
 # ---------------------------------------------------------------------
 
-def privacy_utility_plot(n_samples_list, epsilon_values,
-                         ms_mse_n, ms_se_n,
-                         dp_mse_n, dp_se_n,
-                         dp_mse_eps_dict,
-                         results_dir):
+def privacy_utility_plot(n_samples_list, epsilon_values, mse_eps_dict, results_dir):
     ensure_dir(results_dir)
     fig, ax = plt.subplots(figsize=(8, 6))
     palette = sns.color_palette("Set2", len(n_samples_list))
 
     for i, n_samples in enumerate(n_samples_list):
-        ms_mean, ms_se, dp_means, dp_ses = dp_mse_eps_dict[n_samples]
+        stats = mse_eps_dict[n_samples]
+        ms_means = stats["ms_means"]
+        ms_ses = stats["ms_ses"]
+        dp_means = stats["dp_means"]
+        dp_ses = stats["dp_ses"]
 
         ax.errorbar(
             epsilon_values, dp_means, yerr=dp_ses,
@@ -502,13 +696,12 @@ def privacy_utility_plot(n_samples_list, epsilon_values,
             color=palette[i], capsize=3
         )
 
-        ax.hlines(
-            ms_mean,
-            epsilon_values[0], epsilon_values[-1],
-            colors=palette[i],
-            linestyles='dashed',
-            linewidth=1.2,
-            label=f"MS n={n_samples}"
+        ax.errorbar(
+            epsilon_values, ms_means, yerr=ms_ses,
+            marker='s', linestyle='--',
+            linewidth=1.4, markersize=5,
+            label=f"MS n={n_samples}",
+            color=palette[i], capsize=3, alpha=0.95
         )
 
     ax.set_xlabel("Privacy budget $\epsilon$")
@@ -517,6 +710,7 @@ def privacy_utility_plot(n_samples_list, epsilon_values,
     ax.grid(axis='y', linestyle='--', alpha=0.4)
     ax.legend(loc="upper right", frameon=True)
     ax.set_xscale('log')
+    ax.set_yscale('log')
     plt.tight_layout()
     plt.show()
 
@@ -526,7 +720,7 @@ def privacy_utility_plot(n_samples_list, epsilon_values,
     plt.close(fig)
 
 # ---------------------------------------------------------------------
-# Helpers for C (clip_multiplier) and m sweeps
+# Helpers for hyperparameter sweeps
 # ---------------------------------------------------------------------
 
 def _run_dp_grams_mse_single(
@@ -535,11 +729,13 @@ def _run_dp_grams_mse_single(
     epsilon,
     delta,
     h,
-    T,
-    p0,
+    T=None,
     m=None,
-    clip_multiplier=1.0,
-    seed=0
+    clip_multiplier=DEFAULT_CLIP_MULTIPLIER,
+    eta=DEFAULT_ETA,
+    kappa_init=DEFAULT_KAPPA_INIT,
+    init_epsilon_frac=DEFAULT_INIT_EPSILON_FRAC,
+    seed=0,
 ):
     rng = np.random.default_rng(seed)
 
@@ -550,10 +746,12 @@ def _run_dp_grams_mse_single(
         delta=delta,
         T=T,
         h=h,
-        p0=p0,
         rng=rng,
         m=m,
-        clip_multiplier=clip_multiplier
+        clip_multiplier=clip_multiplier,
+        eta=eta,
+        kappa_init=kappa_init,
+        init_epsilon_frac=init_epsilon_frac,
     )
     runtime = time.perf_counter() - t0
 
@@ -573,11 +771,13 @@ def sweep_clip_multiplier(
     delta,
     h,
     T,
-    p0,
     m_fixed,
     clip_multipliers,
     n_reps=20,
     base_seed=12345,
+    kappa_init_fixed=DEFAULT_KAPPA_INIT,
+    init_epsilon_frac_fixed=DEFAULT_INIT_EPSILON_FRAC,
+    eta_fixed=DEFAULT_ETA,
 ):
     results = []
     rng = np.random.default_rng(base_seed)
@@ -593,10 +793,12 @@ def sweep_clip_multiplier(
                 delta=delta,
                 h=h,
                 T=T,
-                p0=p0,
                 m=m_fixed,
                 clip_multiplier=cm,
-                seed=seed
+                eta=eta_fixed,
+                kappa_init=kappa_init_fixed,
+                init_epsilon_frac=init_epsilon_frac_fixed,
+                seed=seed,
             )
             mses.append(mse)
             times.append(rt)
@@ -606,11 +808,11 @@ def sweep_clip_multiplier(
         results.append({
             "clip_multiplier": cm,
             "mean_mse": float(np.nanmean(mses)),
-            "std_mse": float(np.nanstd(mses)),
+            "se_mse": standard_error(mses),
             "min_mse": float(np.nanmin(mses)),
             "max_mse": float(np.nanmax(mses)),
             "mean_time": float(np.nanmean(times)),
-            "std_time": float(np.nanstd(times)),
+            "se_time": standard_error(times),
         })
 
     results.sort(key=lambda r: r["clip_multiplier"])
@@ -624,11 +826,13 @@ def sweep_minibatch_size(
     delta,
     h,
     T,
-    p0,
     m_values,
-    clip_multiplier_fixed=1.0,
+    clip_multiplier_fixed=DEFAULT_CLIP_MULTIPLIER,
     n_reps=20,
     base_seed=54321,
+    kappa_init_fixed=DEFAULT_KAPPA_INIT,
+    init_epsilon_frac_fixed=DEFAULT_INIT_EPSILON_FRAC,
+    eta_fixed=DEFAULT_ETA,
 ):
     results = []
     rng = np.random.default_rng(base_seed)
@@ -644,10 +848,12 @@ def sweep_minibatch_size(
                 delta=delta,
                 h=h,
                 T=T,
-                p0=p0,
                 m=m,
                 clip_multiplier=clip_multiplier_fixed,
-                seed=seed
+                eta=eta_fixed,
+                kappa_init=kappa_init_fixed,
+                init_epsilon_frac=init_epsilon_frac_fixed,
+                seed=seed,
             )
             mses.append(mse)
             times.append(rt)
@@ -657,33 +863,88 @@ def sweep_minibatch_size(
         results.append({
             "m": int(m),
             "mean_mse": float(np.nanmean(mses)),
-            "std_mse": float(np.nanstd(mses)),
+            "se_mse": standard_error(mses),
             "min_mse": float(np.nanmin(mses)),
             "max_mse": float(np.nanmax(mses)),
             "mean_time": float(np.nanmean(times)),
-            "std_time": float(np.nanstd(times)),
+            "se_time": standard_error(times),
         })
 
     results.sort(key=lambda r: r["m"])
     return results
 
 
+def sweep_eta(
+    data,
+    true_modes,
+    epsilon,
+    delta,
+    h,
+    T,
+    m_fixed,
+    eta_values,
+    clip_multiplier_fixed=DEFAULT_CLIP_MULTIPLIER,
+    n_reps=20,
+    base_seed=24680,
+    kappa_init_fixed=DEFAULT_KAPPA_INIT,
+    init_epsilon_frac_fixed=DEFAULT_INIT_EPSILON_FRAC,
+):
+    results = []
+    rng = np.random.default_rng(base_seed)
+
+    for eta in eta_values:
+        mses, times = [], []
+        for _ in range(n_reps):
+            seed = int(rng.integers(0, 2**31 - 1))
+            mse, rt = _run_dp_grams_mse_single(
+                data=data,
+                true_modes=true_modes,
+                epsilon=epsilon,
+                delta=delta,
+                h=h,
+                T=T,
+                m=m_fixed,
+                clip_multiplier=clip_multiplier_fixed,
+                eta=eta,
+                kappa_init=kappa_init_fixed,
+                init_epsilon_frac=init_epsilon_frac_fixed,
+                seed=seed,
+            )
+            mses.append(mse)
+            times.append(rt)
+
+        mses = np.array(mses, dtype=float)
+        times = np.array(times, dtype=float)
+        results.append({
+            "eta": float(eta),
+            "mean_mse": float(np.nanmean(mses)),
+            "se_mse": standard_error(mses),
+            "min_mse": float(np.nanmin(mses)),
+            "max_mse": float(np.nanmax(mses)),
+            "mean_time": float(np.nanmean(times)),
+            "se_time": standard_error(times),
+        })
+
+    results.sort(key=lambda r: r["eta"])
+    return results
+
+
 def save_clip_multiplier_results_txt(results, path):
     ensure_dir(os.path.dirname(path))
     header = (
-        f"{'clip_mult':>10} | {'mean_mse':>10} | {'std_mse':>10} | "
-        f"{'min_mse':>10} | {'max_mse':>10} | {'mean_t':>10} | {'std_t':>10}"
+        f"{'clip_mult':>10} | {'mean_mse':>10} | {'se_mse':>10} | "
+        f"{'min_mse':>10} | {'max_mse':>10} | {'mean_t':>10} | {'se_t':>10}"
     )
     lines = [header, "-" * len(header)]
     for r in results:
         line = (
             f"{r['clip_multiplier']:10.3f} | "
             f"{r['mean_mse']:10.4f} | "
-            f"{r['std_mse']:10.4f} | "
+            f"{r['se_mse']:10.4f} | "
             f"{r['min_mse']:10.4f} | "
             f"{r['max_mse']:10.4f} | "
             f"{r['mean_time']:10.4f} | "
-            f"{r['std_time']:10.4f}"
+            f"{r['se_time']:10.4f}"
         )
         lines.append(line)
     with open(path, "w") as f:
@@ -694,24 +955,47 @@ def save_clip_multiplier_results_txt(results, path):
 def save_minibatch_results_txt(results, path):
     ensure_dir(os.path.dirname(path))
     header = (
-        f"{'m':>10} | {'mean_mse':>10} | {'std_mse':>10} | "
-        f"{'min_mse':>10} | {'max_mse':>10} | {'mean_t':>10} | {'std_t':>10}"
+        f"{'m':>10} | {'mean_mse':>10} | {'se_mse':>10} | "
+        f"{'min_mse':>10} | {'max_mse':>10} | {'mean_t':>10} | {'se_t':>10}"
     )
     lines = [header, "-" * len(header)]
     for r in results:
         line = (
             f"{r['m']:10d} | "
             f"{r['mean_mse']:10.4f} | "
-            f"{r['std_mse']:10.4f} | "
+            f"{r['se_mse']:10.4f} | "
             f"{r['min_mse']:10.4f} | "
             f"{r['max_mse']:10.4f} | "
             f"{r['mean_time']:10.4f} | "
-            f"{r['std_time']:10.4f}"
+            f"{r['se_time']:10.4f}"
         )
         lines.append(line)
     with open(path, "w") as f:
         f.write("\n".join(lines))
     print(f"[saved] Minibatch sweep results -> {path}")
+
+
+def save_eta_results_txt(results, path):
+    ensure_dir(os.path.dirname(path))
+    header = (
+        f"{'eta':>10} | {'mean_mse':>10} | {'se_mse':>10} | "
+        f"{'min_mse':>10} | {'max_mse':>10} | {'mean_t':>10} | {'se_t':>10}"
+    )
+    lines = [header, "-" * len(header)]
+    for r in results:
+        line = (
+            f"{r['eta']:10.4f} | "
+            f"{r['mean_mse']:10.4f} | "
+            f"{r['se_mse']:10.4f} | "
+            f"{r['min_mse']:10.4f} | "
+            f"{r['max_mse']:10.4f} | "
+            f"{r['mean_time']:10.4f} | "
+            f"{r['se_time']:10.4f}"
+        )
+        lines.append(line)
+    with open(path, "w") as f:
+        f.write("\n".join(lines))
+    print(f"[saved] Eta sweep results -> {path}")
 
 
 def plot_clip_multiplier_results_multi_n(clip_results_by_n, clip_grid, n_list, out_path):
@@ -728,7 +1012,7 @@ def plot_clip_multiplier_results_multi_n(clip_results_by_n, clip_grid, n_list, o
             if cm in stats_by_cm:
                 xs.append(cm)
                 ys.append(stats_by_cm[cm]["mean_mse"])
-                yerr.append(stats_by_cm[cm]["std_mse"])
+                yerr.append(stats_by_cm[cm]["se_mse"])
 
         if not xs:
             continue
@@ -764,10 +1048,10 @@ def plot_minibatch_results_grid(m_results_by_n, n_list, out_path):
         results = m_results_by_n[n]
         m_vals = [r["m"] for r in results]
         mean_mses = [r["mean_mse"] for r in results]
-        std_mses = [r["std_mse"] for r in results]
+        se_mses = [r["se_mse"] for r in results]
 
         ax.errorbar(
-            m_vals, mean_mses, yerr=std_mses,
+            m_vals, mean_mses, yerr=se_mses,
             marker="o", linestyle="-",
             color=palette[idx],
             capsize=3
@@ -788,6 +1072,42 @@ def plot_minibatch_results_grid(m_results_by_n, n_list, out_path):
     plt.show()
     plt.close()
 
+
+def plot_eta_results_grid(eta_results_by_n, n_list, out_path):
+    ensure_dir(os.path.dirname(out_path))
+    fig, axes = plt.subplots(2, 2, figsize=(10, 8), sharey=True)
+    axes = axes.flatten()
+    palette = sns.color_palette("Set2", len(n_list))
+
+    for idx, n in enumerate(n_list):
+        ax = axes[idx]
+        results = eta_results_by_n[n]
+        eta_vals = [r["eta"] for r in results]
+        mean_mses = [r["mean_mse"] for r in results]
+        se_mses = [r["se_mse"] for r in results]
+
+        ax.errorbar(
+            eta_vals, mean_mses, yerr=se_mses,
+            marker="o", linestyle="-",
+            color=palette[idx],
+            capsize=3
+        )
+        ax.set_title(f"n = {n}")
+        ax.grid(True, alpha=0.4)
+        ax.set_xscale("log")
+
+    axes[0].set_ylabel("MSE")
+    axes[2].set_ylabel("MSE")
+    axes[2].set_xlabel(r"Step size $\eta$")
+    axes[3].set_xlabel(r"Step size $\eta$")
+
+    fig.suptitle(r"MSE vs $\eta$ across n for 5-Modal Bivariate t-Mixture", y=0.98)
+    plt.tight_layout(rect=[0, 0, 1, 0.96])
+    plt.savefig(out_path, dpi=120)
+    print(f"[saved] Eta MSE grid plot -> {out_path}")
+    plt.show()
+    plt.close()
+
 # ---------------------------------------------------------------------
 # Main experiment entrypoint
 # ---------------------------------------------------------------------
@@ -802,39 +1122,43 @@ def main():
     base_seed = 42
     n_samples_base = 1200
 
-    # n-range and eps-grid used for privacy-utility AND hyperparameter sweeps
     n_samples_list = [700, 1000, 2000, 5000]
-    epsilon_values = [0.1, 0.2, 0.5, 1, 5]
+    epsilon_values = [0.1, 0.25, 0.5, 1, 5]
 
-    # -----------------------------------------------------------------
-    # Base dataset and bandwidth (for main demo + visualizations)
-    # -----------------------------------------------------------------
+    clip_multiplier = DEFAULT_CLIP_MULTIPLIER
+    kappa_init = DEFAULT_KAPPA_INIT
+    init_epsilon_frac = DEFAULT_INIT_EPSILON_FRAC
+    eta = DEFAULT_ETA
+
     data, true_modes, h = make_data(n_samples_base, base_seed)
-    T = int(math.ceil(math.log(max(2, n_samples_base))))
+    T_ms = int(math.ceil(math.log(max(2, n_samples_base))))
 
     ms_modes_all, dp_modes_all = [], []
     ms_mses, dp_mses = [], []
     ms_times, dp_times = [], []
 
+
     for run in range(n_runs):
         run_seed = base_seed + run
-        rng = np.random.default_rng(run_seed)
 
-        # Non-private MS
-        t0 = time.perf_counter()
-        ms_raw = mean_shift(data, T=T, bandwidth=h, p=p, seed=rng)
-        ms_est = merge_modes(ms_raw)
-        ms_times.append(time.perf_counter() - t0)
-        ms_modes_all.append(ms_est)
-
-        # DP-GRAMS
-        t0 = time.perf_counter()
-        _, dp_raw = dp_grams(
-            X=data, epsilon=epsilon, delta=delta,
-            T=T, h=h, p0=p, rng=rng
+        ms_est, dp_est, ms_time, dp_time, h_used = run_ms_and_dp_with_full_data_ms_init(
+            data=data,
+            epsilon=epsilon,
+            delta=delta,
+            h=h,
+            ms_T=T_ms,
+            dp_T=None,
+            seed=run_seed,
+            clip_multiplier=clip_multiplier,
+            eta=eta,
+            kappa_init=kappa_init,
+            init_epsilon_frac=init_epsilon_frac,
         )
-        dp_est = merge_modes(dp_raw)
-        dp_times.append(time.perf_counter() - t0)
+
+
+        ms_times.append(ms_time)
+        dp_times.append(dp_time)
+        ms_modes_all.append(ms_est)
         dp_modes_all.append(dp_est)
 
         ms_mses.append(mode_matching_mse(true_modes, ms_est))
@@ -843,15 +1167,19 @@ def main():
     stats = (
         f"n_samples: {n_samples_base}\n"
         f"dimension d: {data.shape[1]}\n"
-        f"T (MS iterations): {T}\n"
-        f"T (DP iterations chosen): {T}\n"
+        f"T (MS iterations): {T_ms}\n"
+        f"T (DP iterations): internal via dp_grams (cT * base_T)\n"
         f"privacy epsilon: {epsilon}\n"
         f"privacy delta: {delta}\n"
-        f"bandwidth h (Silverman on data): {h:.6f}\n\n"
-        f"MS MSE mean+-std: {np.mean(ms_mses):.6f} ± {np.std(ms_mses):.6f}\n"
-        f"DP-GRAMS MSE mean+-std: {np.mean(dp_mses):.6f} ± {np.std(dp_mses):.6f}\n"
-        f"MS time mean+-std: {np.mean(ms_times):.4f} ± {np.std(ms_times):.4f}\n"
-        f"DP-GRAMS time mean+-std: {np.mean(dp_times):.4f} ± {np.std(dp_times):.4f}\n"
+        f"bandwidth h (Silverman on data): {h:.6f}\n"
+        f"clip_multiplier: {clip_multiplier}\n"
+        f"kappa_init: {kappa_init}\n"
+        f"init_epsilon_frac: {init_epsilon_frac}\n"
+        f"eta: {eta}\n\n"
+        f"MS MSE mean±se: {np.mean(ms_mses):.6f} ± {standard_error(ms_mses):.6f}\n"
+        f"DP-GRAMS MSE mean±se: {np.mean(dp_mses):.6f} ± {standard_error(dp_mses):.6f}\n"
+        f"MS time mean±se: {np.mean(ms_times):.4f} ± {standard_error(ms_times):.4f}\n"
+        f"DP-GRAMS time mean±se: {np.mean(dp_times):.4f} ± {standard_error(dp_times):.4f}\n"
     )
     stats_path = os.path.join(results_dir, "stats.txt")
     save_text(stats_path, stats)
@@ -870,23 +1198,59 @@ def main():
     save_text(all_modes_path, all_modes_text)
     print(f"[saved] All modes listing -> {all_modes_path}")
 
-    # -----------------------------------------------------------------
-    # Hyperparameter sweeps for clip_multiplier (C) and minibatch m
-    # across different n in n_samples_list
-    # -----------------------------------------------------------------
-    clip_grid = [0.01, 0.1, 0.5, 1.0, 2.0]
-    print("\n[hyperparam] Running clip_multiplier sweeps across n...")
 
+    # 1) KDE surface
+    kde_surface_plot(data, true_modes, results_dir)
+
+    # 2) Single plot of MS, truth, DP-GRAMS
+    contour_plot_single(
+        data, true_modes,
+        ms_modes_all[0], dp_modes_all[0],
+        results_dir
+    )
+
+    # 3) 20-grid
+    contour_plot_grid(
+        data, true_modes,
+        ms_modes_all, dp_modes_all,
+        results_dir, ncols=5
+    )
+
+    # 4) Privacy-utility curve
+    mse_eps_dict = mse_vs_epsilon_for_n_samples(
+        n_samples_list,
+        epsilon_values,
+        delta,
+        p,
+        n_runs,
+        base_seed=base_seed,
+        results_dir=results_dir,
+        clip_multiplier=clip_multiplier,
+        kappa_init=kappa_init,
+        init_epsilon_frac=init_epsilon_frac,
+        eta=eta,
+    )
+    privacy_utility_plot(
+        n_samples_list,
+        epsilon_values,
+        mse_eps_dict,
+        results_dir
+    )
+
+    # 5) Hyperparameter sweeps
+    clip_grid = [0.4, 0.5, 0.6, 0.8, 1.0]
+    eta_grid = [0.2, 0.3, 0.6, 1.0, 2.0]
+
+    print("\n[hyperparam] Running clip_multiplier sweeps across n...")
     clip_results_by_n = {}
     for idx, n_sweep in enumerate(n_samples_list):
         seed_n = base_seed + 10000 * (idx + 1)
         data_sweep, true_modes_sweep, h_sweep = make_data(n_sweep, seed_n)
-        T_sweep = int(math.ceil(math.log(max(2, n_sweep))))
         m_default = int(n_sweep / math.log(n_sweep))
 
         print(
             f"\n[hyperparam][clip] n={n_sweep}, "
-            f"h={h_sweep:.4f}, T={T_sweep}, m_default={m_default}"
+            f"h={h_sweep:.4f}, m_default={m_default}"
         )
 
         clip_results = sweep_clip_multiplier(
@@ -895,12 +1259,14 @@ def main():
             epsilon=epsilon,
             delta=delta,
             h=h_sweep,
-            T=T_sweep,
-            p0=p,
+            T=None,
             m_fixed=m_default,
             clip_multipliers=clip_grid,
             n_reps=20,
             base_seed=12345,
+            kappa_init_fixed=kappa_init,
+            init_epsilon_frac_fixed=init_epsilon_frac,
+            eta_fixed=eta,
         )
         clip_results_by_n[n_sweep] = clip_results
 
@@ -920,17 +1286,15 @@ def main():
 
     m_grid_frac = [0.01, 0.05, 0.1, 0.2, 1.0]
     print("\n[hyperparam] Running minibatch size sweeps across n...")
-
     m_results_by_n = {}
     for idx, n_sweep in enumerate(n_samples_list):
         seed_n = base_seed + 20000 * (idx + 1)
         data_sweep, true_modes_sweep, h_sweep = make_data(n_sweep, seed_n)
-        T_sweep = int(math.ceil(math.log(max(2, n_sweep))))
 
         m_grid = sorted(set(max(1, int(frac * n_sweep)) for frac in m_grid_frac))
         print(
             f"\n[hyperparam][minibatch] n={n_sweep}, "
-            f"h={h_sweep:.4f}, T={T_sweep}, m_grid={m_grid}"
+            f"h={h_sweep:.4f}, m_grid={m_grid}"
         )
 
         m_results = sweep_minibatch_size(
@@ -939,12 +1303,14 @@ def main():
             epsilon=epsilon,
             delta=delta,
             h=h_sweep,
-            T=T_sweep,
-            p0=p,
+            T=None,
             m_values=m_grid,
-            clip_multiplier_fixed=1.0,
+            clip_multiplier_fixed=clip_multiplier,
             n_reps=20,
             base_seed=54321,
+            kappa_init_fixed=kappa_init,
+            init_epsilon_frac_fixed=init_epsilon_frac,
+            eta_fixed=eta,
         )
         m_results_by_n[n_sweep] = m_results
 
@@ -961,47 +1327,75 @@ def main():
         m_plot_grid_path
     )
 
-    # -----------------------------------------------------------------
-    # Visualizations (on base dataset)
-    # -----------------------------------------------------------------
-    contour_plot_single(
-        data, true_modes,
-        ms_modes_all[0], dp_modes_all[0],
-        results_dir
-    )
-    contour_plot_grid(
-        data, true_modes,
-        ms_modes_all, dp_modes_all,
-        results_dir, ncols=5
+    print("\n[hyperparam] Running eta sweeps across n...")
+    eta_results_by_n = {}
+    for idx, n_sweep in enumerate(n_samples_list):
+        seed_n = base_seed + 30000 * (idx + 1)
+        data_sweep, true_modes_sweep, h_sweep = make_data(n_sweep, seed_n)
+        m_default = int(n_sweep / math.log(n_sweep))
+
+        print(
+            f"\n[hyperparam][eta] n={n_sweep}, "
+            f"h={h_sweep:.4f}, m_default={m_default}, eta_grid={eta_grid}"
+        )
+
+        eta_results = sweep_eta(
+            data=data_sweep,
+            true_modes=true_modes_sweep,
+            epsilon=epsilon,
+            delta=delta,
+            h=h_sweep,
+            T=None,
+            m_fixed=m_default,
+            eta_values=eta_grid,
+            clip_multiplier_fixed=clip_multiplier,
+            n_reps=20,
+            base_seed=24680,
+            kappa_init_fixed=kappa_init,
+            init_epsilon_frac_fixed=init_epsilon_frac,
+        )
+        eta_results_by_n[n_sweep] = eta_results
+
+        eta_txt_path_n = os.path.join(
+            results_dir,
+            f"mse_vs_eta_n{n_sweep}.txt"
+        )
+        save_eta_results_txt(eta_results, eta_txt_path_n)
+
+    eta_plot_grid_path = os.path.join(results_dir, "mse_vs_eta_grid.pdf")
+    plot_eta_results_grid(
+        eta_results_by_n,
+        n_samples_list,
+        eta_plot_grid_path
     )
 
-    # -----------------------------------------------------------------
-    # Privacy-utility experiments
-    # -----------------------------------------------------------------
-    ms_mse_n, ms_se_n, dp_mse_n, dp_se_n = mse_vs_n_samples(
-        n_samples_list, epsilon, delta, p,
-        n_runs, base_seed=base_seed,
-        results_dir=results_dir
-    )
-    dp_mse_eps_dict = mse_vs_epsilon_for_n_samples(
-        n_samples_list, epsilon_values,
-        delta, p, n_runs,
+    # Optional summary tables
+    mse_vs_n_samples(
+        n_samples_list,
+        epsilon,
+        delta,
+        p,
+        n_runs,
         base_seed=base_seed,
-        results_dir=results_dir
-    )
-    privacy_utility_plot(
-        n_samples_list, epsilon_values,
-        ms_mse_n, ms_se_n,
-        dp_mse_n, dp_se_n,
-        dp_mse_eps_dict,
-        results_dir
+        results_dir=results_dir,
+        clip_multiplier=clip_multiplier,
+        kappa_init=kappa_init,
+        init_epsilon_frac=init_epsilon_frac,
+        eta=eta,
     )
 
     mse_runtime_table(
-        n_samples_list, epsilon_values,
-        delta, p, n_runs,
+        n_samples_list,
+        epsilon_values,
+        delta,
+        p,
+        n_runs,
         base_seed=base_seed,
-        results_dir=results_dir
+        results_dir=results_dir,
+        clip_multiplier=clip_multiplier,
+        kappa_init=kappa_init,
+        init_epsilon_frac=init_epsilon_frac,
+        eta=eta,
     )
 
 if __name__ == "__main__":

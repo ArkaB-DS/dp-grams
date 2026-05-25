@@ -1,0 +1,10 @@
+Digits PCA summary
+------------------
+Dataset: sklearn.datasets.load_digits
+X shape: (1797, 64)
+y shape: (1797,)
+Standardized: True
+n_components: 50
+Cumulative variance first 10 PCs: 0.58873755
+Cumulative variance first 20 PCs: 0.79313763
+Cumulative variance first 50 PCs: 0.98275919

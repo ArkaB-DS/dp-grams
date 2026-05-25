@@ -1,0 +1,10 @@
+DAP Initialization Summary
+---------------------------
+Num data points: 1200
+Num candidate points: 1849
+k (anchors): 22
+Epsilon init: 0.300000
+Epsilon per draw: 0.013636
+Init score: local empirical mass score
+u-score min/max: 0 / 0.2025
+avg selection prob min/max: 2.03689e-05 / 0.00251032

@@ -1,4 +1,4 @@
-# # modal_reg_sin.py
+# modal_reg_sin.py
 
 import numpy as np
 import matplotlib.pyplot as plt
@@ -15,7 +15,6 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from synthetic_data_apps.dp_pms import dp_pms
 from pms import partial_mean_shift
-from main_scripts.mode_matching_mse import mode_matching_mse
 
 # ---------------------------------------------------------------------
 # Plot styling
@@ -97,26 +96,43 @@ def sort_xy_for_line_plot(x, y):
 sigma_noise = 0.15
 
 
+def true_modal_set(x: float) -> np.ndarray:
+    """
+    Oracle conditional modal set for the sinusoidal 2-component mixture:
+        { 1.5 + 0.5 sin(3 pi x), 0.5 sin(3 pi x) }.
+    """
+    x = float(x)
+    upper = 1.5 + 0.5 * np.sin(3.0 * np.pi * x)
+    lower = 0.5 * np.sin(3.0 * np.pi * x)
+    return np.array([upper, lower], dtype=float)
+
+
+def truth_based_modal_mse(x_vals, y_vals) -> float:
+    """
+    Pointwise truth-based modal MSE:
+        mean_i min_{m in M(x_i)} (y_i - m)^2
+    where M(x_i) is the oracle modal set at x_i.
+    """
+    x_vals = np.asarray(x_vals, dtype=float).reshape(-1)
+    y_vals = np.asarray(y_vals, dtype=float).reshape(-1)
+
+    if len(x_vals) != len(y_vals):
+        raise ValueError("x_vals and y_vals must have the same length.")
+
+    errs = np.empty(len(x_vals), dtype=float)
+    for i, (x, y) in enumerate(zip(x_vals, y_vals)):
+        modes = true_modal_set(float(x))
+        errs[i] = np.min((float(y) - modes) ** 2)
+
+    return float(np.mean(errs))
+
+
 def generate_sin_data(n, sigma=sigma_noise, seed=None):
     """
     Sinusoidal 2-component mixture:
       - Half samples: Y ~ N(1.5 + 0.5 sin(3πX), sigma^2)
       - Half samples: Y ~ N(0.5 sin(3πX), sigma^2)
       with X ~ Unif(0,1) independently for each component.
-
-    Parameters
-    ----------
-    n : int
-        Number of total samples.
-    sigma : float
-        Gaussian noise level.
-    seed : int or None
-        RNG seed.
-
-    Returns
-    -------
-    X : ndarray shape (n,)
-    Y : ndarray shape (n,)
     """
     rng = np.random.default_rng(seed)
 
@@ -139,22 +155,7 @@ def make_sin_data_with_pms(n, sigma, seed):
     Helper used in hyperparameter sweeps:
       1) generate sinusoidal data
       2) compute PMS reference curve
-      3) return (X, Y, pms_ref, T_pms)
-
-    Parameters
-    ----------
-    n : int
-    sigma : float
-    seed : int
-
-    Returns
-    -------
-    X : ndarray
-    Y : ndarray
-    pms_ref : ndarray of shape (n, 2)
-        Columns are (X, Y_pms)
-    T_pms : int
-        PMS iteration count
+      3) return (X, Y, Y_pms, T_pms)
     """
     X, Y = generate_sin_data(n, sigma=sigma, seed=seed)
     T_pms = int(np.ceil(np.log(max(2, n))))
@@ -165,8 +166,7 @@ def make_sin_data_with_pms(n, sigma, seed):
         bandwidth=None,
         T=T_pms,
     )
-    pms_ref = np.column_stack([X, Y_pms])
-    return X, Y, pms_ref, T_pms
+    return X, Y, Y_pms, T_pms
 
 
 # ---------------------------------------------------------------------
@@ -176,14 +176,27 @@ def make_sin_data_with_pms(n, sigma, seed):
 results_dir = "results/modal_regression_sin"
 ensure_dir(results_dir)
 
-n_values = [200, 500, 1000, 2000]
+n_values = [200, 600, 1200, 2400]
 eps_values = [0.1, 0.2, 0.5, 1.0]
 n_runs = 20
 MAX_WORKERS = min(8, os.cpu_count() or 8)
 DELTA_DEFAULT = 1e-5
+PUBLIC_X_DOMAIN = (0.0, 1.0)
+PUBLIC_Y_DOMAIN = (-1.0, 2.5)  # public simulation bounds for the response axis
+
+# These defaults are used in the baseline, privacy-utility, and sweep runs.
+DP_CLIP_MULTIPLIER = 0.005
+DP_INIT_EPSILON_FRAC = 0.20
+DP_DAP_GRID_MULTIPLIER = 0.20
+DP_DAP_SCORE_MULTIPLIER = 3.00
+DP_ETA_MULTIPLIER = 1.50
+DP_T_MULTIPLIER = 2
+DP_BANDWIDTH = 0.22
+DP_KAPPA_INIT = 30.0
+DP_BASELINE_SEED = 12345
 
 # Hyperparameter sweep settings
-clip_grid = [0.01, 0.02, 0.05, 0.1, 0.25]
+clip_grid = [0.001, 0.002, 0.005, 0.01]
 m_grid_frac = [0.01, 0.05, 0.1, 0.2, 1.0]
 epsilon_hparam = 1.0
 n_reps_hparam = 20
@@ -209,7 +222,6 @@ if not os.path.exists(dp_perrun_csv):
             ]
         )
 
-# PMS per-run CSV
 pms_perrun_csv = os.path.join(results_dir, "pms_per_run_results.csv")
 if not os.path.exists(pms_perrun_csv):
     with open(pms_perrun_csv, "w", newline="") as f:
@@ -254,17 +266,6 @@ def pms_worker_on_dataset(X, Y, T_iter=None):
     """
     Run non-private PMS once on a provided dataset and return:
         (runtime, Y_pms, X_copy)
-
-    Parameters
-    ----------
-    X, Y : ndarrays
-    T_iter : int or None
-
-    Returns
-    -------
-    runtime : float
-    Y_pms : ndarray
-    X_copy : ndarray
     """
     n = len(X)
     T_use = T_iter if T_iter is not None else int(np.ceil(np.log(max(2, n))))
@@ -295,23 +296,6 @@ def dp_pms_worker_on_dataset(
     """
     Run DP-PMS once on a provided dataset and return:
         (seed, runtime, Y_dp, X_copy)
-
-    Parameters
-    ----------
-    X, Y : ndarrays
-    epsilon, delta : float
-    seed : int
-    T_iter : int or None
-    m : int or None
-    clip_multiplier : float or None
-    verbose : bool
-
-    Returns
-    -------
-    seed : int
-    runtime : float
-    Y_dp : ndarray
-    X_copy : ndarray
     """
     rng = np.random.default_rng(int(seed))
     n = len(X)
@@ -320,9 +304,18 @@ def dp_pms_worker_on_dataset(
     kwargs = dict(
         epsilon=float(epsilon),
         delta=float(delta),
-        T=int(T_use),
+        T=int(np.ceil(DP_T_MULTIPLIER * T_use)),
         rng=rng,
         verbose=verbose,
+        x_domain=PUBLIC_X_DOMAIN,
+        y_domain=PUBLIC_Y_DOMAIN,
+        clip_multiplier=DP_CLIP_MULTIPLIER,
+        init_epsilon_frac=DP_INIT_EPSILON_FRAC,
+        dap_grid_multiplier=DP_DAP_GRID_MULTIPLIER,
+        dap_score_multiplier=DP_DAP_SCORE_MULTIPLIER,
+        eta_multiplier=DP_ETA_MULTIPLIER,
+        bandwidth=DP_BANDWIDTH,
+        kappa_init=DP_KAPPA_INIT,
     )
     if m is not None:
         kwargs["m"] = int(m)
@@ -330,14 +323,15 @@ def dp_pms_worker_on_dataset(
         kwargs["clip_multiplier"] = float(clip_multiplier)
 
     t0 = time.perf_counter()
-    Y_dp = dp_pms(
+    X_dp, Y_dp = dp_pms(
         X,
         Y,
         **kwargs,
+        return_x_positions=True,
     )
     runtime = time.perf_counter() - t0
 
-    return int(seed), float(runtime), Y_dp, X.copy()
+    return int(seed), float(runtime), Y_dp, X_dp
 
 
 def paired_pms_dp_worker(
@@ -352,28 +346,8 @@ def paired_pms_dp_worker(
     dp_clip_multiplier=None,
 ):
     """
-    Paired worker for one privacy-utility run:
-      1) generate a fresh dataset using data_seed
-      2) run PMS on that dataset
-      3) run DP-PMS on that same dataset
-      4) compute DP-MSE against the PMS reference curve
-      5) return runtimes and MSEs
-
-    Returns
-    -------
-    out : dict
-        Keys:
-          - n
-          - epsilon
-          - data_seed
-          - dp_seed
-          - T_use
-          - pms_mse
-          - pms_runtime
-          - dp_mse
-          - dp_runtime
+    Paired worker for one privacy-utility run.
     """
-    # Generate data for this run
     X_run, Y_run = generate_sin_data(
         n=n,
         sigma=sigma,
@@ -382,7 +356,6 @@ def paired_pms_dp_worker(
 
     T_use = T_iter if T_iter is not None else int(np.ceil(np.log(max(2, n))))
 
-    # PMS
     pms_t0 = time.perf_counter()
     Y_pms = partial_mean_shift(
         X_run,
@@ -392,19 +365,24 @@ def paired_pms_dp_worker(
         T=int(T_use),
     )
     pms_runtime = time.perf_counter() - pms_t0
-    pms_ref = np.column_stack([X_run, Y_pms])
+    pms_mse = truth_based_modal_mse(X_run, Y_pms)
 
-    # PMS vs itself = 0 by construction, included for table consistency
-    pms_mse = mode_matching_mse(pms_ref, pms_ref)
-
-    # DP-PMS
     rng_dp = np.random.default_rng(int(dp_seed))
     dp_kwargs = dict(
         epsilon=float(epsilon),
         delta=float(delta),
-        T=int(T_use),
+        T=int(np.ceil(DP_T_MULTIPLIER * T_use)),
         rng=rng_dp,
         verbose=False,
+        x_domain=PUBLIC_X_DOMAIN,
+        y_domain=PUBLIC_Y_DOMAIN,
+        clip_multiplier=DP_CLIP_MULTIPLIER,
+        init_epsilon_frac=DP_INIT_EPSILON_FRAC,
+        dap_grid_multiplier=DP_DAP_GRID_MULTIPLIER,
+        dap_score_multiplier=DP_DAP_SCORE_MULTIPLIER,
+        eta_multiplier=DP_ETA_MULTIPLIER,
+        bandwidth=DP_BANDWIDTH,
+        kappa_init=DP_KAPPA_INIT,
     )
     if dp_m is not None:
         dp_kwargs["m"] = int(dp_m)
@@ -412,15 +390,14 @@ def paired_pms_dp_worker(
         dp_kwargs["clip_multiplier"] = float(dp_clip_multiplier)
 
     dp_t0 = time.perf_counter()
-    Y_dp = dp_pms(
+    X_dp, Y_dp = dp_pms(
         X_run,
         Y_run,
         **dp_kwargs,
+        return_x_positions=True,
     )
     dp_runtime = time.perf_counter() - dp_t0
-
-    est_modes = np.column_stack([X_run, Y_dp])
-    dp_mse = mode_matching_mse(pms_ref, est_modes)
+    dp_mse = truth_based_modal_mse(X_dp, Y_dp)
 
     return {
         "n": int(n),
@@ -438,7 +415,6 @@ def paired_pms_dp_worker(
 def _run_dp_pms_mse_single(
     X,
     Y,
-    pms_ref,
     epsilon,
     delta,
     T,
@@ -448,33 +424,11 @@ def _run_dp_pms_mse_single(
 ):
     """
     Single DP-PMS run for hyperparameter sweeps, returning (MSE, runtime).
-
-    Parameters
-    ----------
-    X, Y : ndarrays
-        Data for a fixed experimental dataset.
-    pms_ref : ndarray
-        PMS reference curve for this fixed dataset.
-    epsilon, delta : float
-        Privacy parameters.
-    T : int
-        Number of iterations.
-    m : int
-        Minibatch size.
-    clip_multiplier : float
-        Clip multiplier.
-    seed : int
-        DP RNG seed.
-
-    Returns
-    -------
-    mse : float
-    runtime : float
     """
     rng = np.random.default_rng(int(seed))
 
     t0 = time.perf_counter()
-    Y_dp = dp_pms(
+    X_dp, Y_dp = dp_pms(
         X,
         Y,
         epsilon=float(epsilon),
@@ -484,11 +438,19 @@ def _run_dp_pms_mse_single(
         clip_multiplier=float(clip_multiplier),
         rng=rng,
         verbose=False,
+        x_domain=PUBLIC_X_DOMAIN,
+        y_domain=PUBLIC_Y_DOMAIN,
+        init_epsilon_frac=DP_INIT_EPSILON_FRAC,
+        dap_grid_multiplier=DP_DAP_GRID_MULTIPLIER,
+        dap_score_multiplier=DP_DAP_SCORE_MULTIPLIER,
+        eta_multiplier=DP_ETA_MULTIPLIER,
+        bandwidth=DP_BANDWIDTH,
+        kappa_init=DP_KAPPA_INIT,
+        return_x_positions=True,
     )
     runtime = time.perf_counter() - t0
 
-    est_modes = np.column_stack([X, Y_dp])
-    mse = mode_matching_mse(pms_ref, est_modes)
+    mse = truth_based_modal_mse(X_dp, Y_dp)
     return float(mse), float(runtime)
 
 
@@ -509,18 +471,13 @@ def sweep_clip_multiplier_modal(
     """
     Sweep over clip_multiplier (C^*) for DP-PMS in the sinusoidal
     2-component modal regression setting, across n in n_list.
-
-    Returns
-    -------
-    clip_results_by_n : dict
-        Maps n -> list of dicts.
     """
     rng = np.random.default_rng(base_seed)
     clip_results_by_n = {}
 
     for idx, n in enumerate(n_list):
         seed_n = int(rng.integers(0, 2**31 - 1))
-        X, Y, pms_ref, T_pms = make_sin_data_with_pms(
+        X, Y, _, T_pms = make_sin_data_with_pms(
             n=n,
             sigma=sigma,
             seed=seed_n,
@@ -542,7 +499,6 @@ def sweep_clip_multiplier_modal(
                 mse, rt = _run_dp_pms_mse_single(
                     X=X,
                     Y=Y,
-                    pms_ref=pms_ref,
                     epsilon=epsilon,
                     delta=delta,
                     T=T_use,
@@ -560,11 +516,11 @@ def sweep_clip_multiplier_modal(
                 {
                     "clip_multiplier": float(cm),
                     "mean_mse": float(np.nanmean(mses)),
-                    "std_mse": float(np.nanstd(mses)),
+                    "se_mse": safe_se(mses),
                     "min_mse": float(np.nanmin(mses)),
                     "max_mse": float(np.nanmax(mses)),
                     "mean_time": float(np.nanmean(times)),
-                    "std_time": float(np.nanstd(times)),
+                    "se_time": safe_se(times),
                 }
             )
 
@@ -586,18 +542,13 @@ def sweep_minibatch_size_modal(
     """
     Sweep over minibatch size m for DP-PMS in the sinusoidal
     2-component modal regression setting, across n in n_list.
-
-    Returns
-    -------
-    m_results_by_n : dict
-        Maps n -> list of dicts.
     """
     rng = np.random.default_rng(base_seed)
     m_results_by_n = {}
 
     for idx, n in enumerate(n_list):
         seed_n = int(rng.integers(0, 2**31 - 1))
-        X, Y, pms_ref, T_pms = make_sin_data_with_pms(
+        X, Y, _, T_pms = make_sin_data_with_pms(
             n=n,
             sigma=sigma,
             seed=seed_n,
@@ -619,12 +570,11 @@ def sweep_minibatch_size_modal(
                 mse, rt = _run_dp_pms_mse_single(
                     X=X,
                     Y=Y,
-                    pms_ref=pms_ref,
                     epsilon=epsilon,
                     delta=delta,
                     T=T_use,
                     m=m_val,
-                    clip_multiplier=1.0,  # baseline C^* for m-sweep
+                    clip_multiplier=DP_CLIP_MULTIPLIER,
                     seed=seed_run,
                 )
                 mses.append(mse)
@@ -637,11 +587,11 @@ def sweep_minibatch_size_modal(
                 {
                     "m": int(m_val),
                     "mean_mse": float(np.nanmean(mses)),
-                    "std_mse": float(np.nanstd(mses)),
+                    "se_mse": safe_se(mses),
                     "min_mse": float(np.nanmin(mses)),
                     "max_mse": float(np.nanmax(mses)),
                     "mean_time": float(np.nanmean(times)),
-                    "std_time": float(np.nanstd(times)),
+                    "se_time": safe_se(times),
                 }
             )
 
@@ -652,95 +602,74 @@ def sweep_minibatch_size_modal(
 
 
 # ---------------------------------------------------------------------
-# Hyperparameter result writers
+# Save hyperparameter results
 # ---------------------------------------------------------------------
 
 
-def save_clip_multiplier_results_txt(results_by_n, clip_values, path):
-    """
-    Save clip-multiplier sweep results as a plain-text table.
-    """
+def save_clip_multiplier_results_txt(results_by_n, path):
     ensure_dir(os.path.dirname(path))
     lines = []
-
     for n in sorted(results_by_n.keys()):
         lines.append(f"=== n = {n} ===")
         header = (
-            f"{'clip_mult':>10} | {'mean_mse':>10} | {'std_mse':>10} | "
-            f"{'min_mse':>10} | {'max_mse':>10} | {'mean_t':>10} | {'std_t':>10}"
+            f"{'clip_mult':>10} | {'mean_mse':>10} | {'se_mse':>10} | "
+            f"{'min_mse':>10} | {'max_mse':>10} | {'mean_t':>10} | {'se_t':>10}"
         )
         lines.append(header)
         lines.append("-" * len(header))
-
         for r in results_by_n[n]:
             line = (
                 f"{r['clip_multiplier']:10.3f} | "
                 f"{r['mean_mse']:10.4f} | "
-                f"{r['std_mse']:10.4f} | "
+                f"{r['se_mse']:10.4f} | "
                 f"{r['min_mse']:10.4f} | "
                 f"{r['max_mse']:10.4f} | "
                 f"{r['mean_time']:10.4f} | "
-                f"{r['std_time']:10.4f}"
+                f"{r['se_time']:10.4f}"
             )
             lines.append(line)
-
         lines.append("")
-
     with open(path, "w") as f:
         f.write("\n".join(lines))
-
     print(f"[saved] Clip-multiplier sweep results -> {path}")
 
 
 def save_minibatch_results_txt(results_by_n, path):
-    """
-    Save minibatch-size sweep results as a plain-text table.
-    """
     ensure_dir(os.path.dirname(path))
     lines = []
-
     for n in sorted(results_by_n.keys()):
         lines.append(f"=== n = {n} ===")
         header = (
-            f"{'m':>10} | {'mean_mse':>10} | {'std_mse':>10} | "
-            f"{'min_mse':>10} | {'max_mse':>10} | {'mean_t':>10} | {'std_t':>10}"
+            f"{'m':>10} | {'mean_mse':>10} | {'se_mse':>10} | "
+            f"{'min_mse':>10} | {'max_mse':>10} | {'mean_t':>10} | {'se_t':>10}"
         )
         lines.append(header)
         lines.append("-" * len(header))
-
         for r in results_by_n[n]:
             line = (
                 f"{r['m']:10d} | "
                 f"{r['mean_mse']:10.4f} | "
-                f"{r['std_mse']:10.4f} | "
+                f"{r['se_mse']:10.4f} | "
                 f"{r['min_mse']:10.4f} | "
                 f"{r['max_mse']:10.4f} | "
                 f"{r['mean_time']:10.4f} | "
-                f"{r['std_time']:10.4f}"
+                f"{r['se_time']:10.4f}"
             )
             lines.append(line)
-
         lines.append("")
-
     with open(path, "w") as f:
         f.write("\n".join(lines))
-
     print(f"[saved] Minibatch sweep results -> {path}")
 
 
 # ---------------------------------------------------------------------
-# Hyperparameter plots
+# Plot hyperparameter results
 # ---------------------------------------------------------------------
 
 
-def plot_clip_multiplier_results_multi_n_modal(
-    clip_results_by_n,
-    clip_values,
-    n_list,
-    out_path,
-):
+def plot_clip_multiplier_results_multi_n_modal(clip_results_by_n, n_list, out_path):
     """
-    Plot MSE vs C^* across n (single panel) for sinusoidal 2-component modal regression.
+    Plot MSE vs clip multiplier across n.
     """
     ensure_dir(os.path.dirname(out_path))
     plt.figure(figsize=(8, 6))
@@ -748,14 +677,9 @@ def plot_clip_multiplier_results_multi_n_modal(
 
     for idx, n in enumerate(n_list):
         results = clip_results_by_n.get(n, [])
-        stats_by_cm = {r["clip_multiplier"]: r for r in results}
-
-        xs, ys, yerr = [], [], []
-        for cm in clip_values:
-            if cm in stats_by_cm:
-                xs.append(cm)
-                ys.append(stats_by_cm[cm]["mean_mse"])
-                yerr.append(stats_by_cm[cm]["std_mse"])
+        xs = [r["clip_multiplier"] for r in results]
+        ys = [r["mean_mse"] for r in results]
+        yerr = [r["se_mse"] for r in results]
 
         if not xs:
             continue
@@ -772,8 +696,10 @@ def plot_clip_multiplier_results_multi_n_modal(
         )
 
     plt.xlabel("Clip Multiplier ($C^*$ scaling)")
+    plt.xscale("log")
+    plt.yscale("log")
     plt.ylabel("MSE")
-    plt.title("MSE vs $C^*$ across n for Sinusoidal 2-Component DP Modal Regression")
+    plt.title("MSE vs $C^*$ across n for Sinusoidal Modal Regression")
     plt.grid(True, alpha=0.4)
     plt.legend(loc="best", frameon=True)
     plt.tight_layout()
@@ -805,7 +731,7 @@ def plot_minibatch_results_grid_modal(
         results = m_results_by_n.get(n, [])
         m_vals = [r["m"] for r in results]
         mean_mses = [r["mean_mse"] for r in results]
-        std_mses = [r["std_mse"] for r in results]
+        se_mses = [r["se_mse"] for r in results]
 
         if not m_vals:
             ax.set_visible(False)
@@ -814,7 +740,7 @@ def plot_minibatch_results_grid_modal(
         ax.errorbar(
             m_vals,
             mean_mses,
-            yerr=std_mses,
+            yerr=se_mses,
             marker="o",
             linestyle="-",
             color=palette[idx],
@@ -823,6 +749,7 @@ def plot_minibatch_results_grid_modal(
         ax.set_title(f"n = {n}")
         ax.grid(True, alpha=0.4)
         ax.set_xscale("log")
+        ax.set_yscale("log")
 
     axes[0].set_ylabel("MSE")
     axes[2].set_ylabel("MSE")
@@ -851,12 +778,11 @@ def make_baseline_visualizations():
       1) PMS vs LOWESS
       2) DP-PMS example at epsilon=1, full batch
     """
-    # Fixed dataset for illustration
     Xb, Yb = generate_sin_data(500, sigma_noise, seed=42)
 
-    # Non-private PMS
     T_base = int(np.ceil(np.log(500)))
-    Y_pms_baseline = partial_mean_shift(
+
+    Y_pms_truth = partial_mean_shift(
         Xb,
         Yb,
         mesh_points=None,
@@ -864,71 +790,82 @@ def make_baseline_visualizations():
         T=T_base,
     )
 
-    # DP-PMS example (epsilon=1, m=n)
-    Y_dp_baseline = dp_pms(
+    X_dp_baseline, Y_dp_baseline = dp_pms(
         Xb,
         Yb,
         epsilon=1.0,
         delta=DELTA_DEFAULT,
-        T=T_base,
+        T=int(np.ceil(DP_T_MULTIPLIER * T_base)),
         m=len(Xb),
-        rng=np.random.default_rng(42),
+        rng=np.random.default_rng(DP_BASELINE_SEED),
         verbose=False,
+        x_domain=PUBLIC_X_DOMAIN,
+        y_domain=PUBLIC_Y_DOMAIN,
+        clip_multiplier=DP_CLIP_MULTIPLIER,
+        init_epsilon_frac=DP_INIT_EPSILON_FRAC,
+        dap_grid_multiplier=DP_DAP_GRID_MULTIPLIER,
+        dap_score_multiplier=DP_DAP_SCORE_MULTIPLIER,
+        eta_multiplier=DP_ETA_MULTIPLIER,
+        bandwidth=DP_BANDWIDTH,
+        kappa_init=DP_KAPPA_INIT,
+        return_x_positions=True,
     )
 
-    # LOWESS smooth
     Y_lowess = lowess(Yb, Xb, frac=0.2, return_sorted=False)
 
-    # Figure 1: PMS vs LOWESS
+    X_lowess, Y_lowess_sorted = sort_xy_for_line_plot(Xb, Y_lowess)
+    X_pms, Y_pms_sorted = sort_xy_for_line_plot(Xb, Y_pms_truth)
+    X_dp, Y_dp_sorted = sort_xy_for_line_plot(X_dp_baseline, Y_dp_baseline)
+
     fig1, ax1 = plt.subplots(figsize=(7, 5))
     ax1.scatter(Xb, Yb, color="skyblue", alpha=0.5, s=15, label="Data")
-    ax1.scatter(Xb, Y_pms_baseline, color="#1f77b4", s=25, marker="D", label="PMS")
-
-    x_sorted, y_lowess_sorted = sort_xy_for_line_plot(Xb, Y_lowess)
+    ax1.scatter(X_pms, Y_pms_sorted, color="#1f77b4", s=25, marker="D", label="PMS")
     ax1.plot(
-        x_sorted,
-        y_lowess_sorted,
+        X_lowess,
+        Y_lowess_sorted,
         color="orange",
         linewidth=2,
         label="LOWESS",
     )
-
     ax1.set_title("Modal Regression for Sinusoidal 2-Component Mixture")
     ax1.set_xlabel("X")
     ax1.set_ylabel("Y")
     ax1.set_xlim(0, 1)
+    if PUBLIC_Y_DOMAIN is not None:
+        ax1.set_ylim(*PUBLIC_Y_DOMAIN)
     ax1.grid(True, linestyle="--", alpha=0.4)
     ax1.legend()
     plt.tight_layout()
-    plt.show()
 
     outpath1 = os.path.join(results_dir, "pms_vs_lowess_modal_regression_sin.pdf")
     fig1.savefig(outpath1, dpi=120)
+    plt.show()
     plt.close(fig1)
     print(f"[saved] PMS vs LOWESS -> {outpath1}")
 
-    # Figure 2: DP-PMS baseline
     fig2, ax2 = plt.subplots(figsize=(7, 5))
     ax2.scatter(Xb, Yb, color="skyblue", alpha=0.5, s=15, label="Data")
     ax2.scatter(
-        Xb,
-        Y_dp_baseline,
+        X_dp,
+        Y_dp_sorted,
         color="#d95f02",
         s=35,
         marker="X",
-        label="DP-PMS ($\\epsilon$=1, m=n)",
+        label="DP-PMS ($\\epsilon$=1)",
     )
-    ax2.set_title("DP Modal Regression for Sinusoidal 2-Component Mixture")
+    ax2.set_title("Differentially Private Modal Regression for Sinusoidal Mixture")
     ax2.set_xlabel("X")
     ax2.set_ylabel("Y")
     ax2.set_xlim(0, 1)
+    if PUBLIC_Y_DOMAIN is not None:
+        ax2.set_ylim(*PUBLIC_Y_DOMAIN)
     ax2.grid(True, linestyle="--", alpha=0.4)
     ax2.legend()
     plt.tight_layout()
-    plt.show()
 
     outpath2 = os.path.join(results_dir, "dp_pms_modal_regression_sin_eps1_full_batch.pdf")
     fig2.savefig(outpath2, dpi=120)
+    plt.show()
     plt.close(fig2)
     print(f"[saved] DP-PMS baseline -> {outpath2}")
 
@@ -941,13 +878,6 @@ def make_baseline_visualizations():
 def run_privacy_utility_experiments():
     """
     Run the main privacy-utility experiments for the sinusoidal design.
-
-    Returns
-    -------
-    results : list of rows
-        Rows for the aggregate CSV.
-    stats_summary : str
-        Human-readable summary text.
     """
     print("\n[PU] Starting privacy-utility experiments (sinusoidal mixture)...")
 
@@ -963,7 +893,6 @@ def run_privacy_utility_experiments():
         for eps in eps_values:
             print(f"[PU] n={n}, eps={eps}: launching {n_runs} paired PMS/DP-PMS runs...")
 
-            # Paired seeds: one dataset seed and one DP seed per run
             data_seeds = [50_000_000 + 100_000 * n + 1_000 * int(10 * eps) + run for run in range(n_runs)]
             dp_seeds = [70_000_000 + 100_000 * n + 1_000 * int(10 * eps) + run for run in range(n_runs)]
 
@@ -991,7 +920,7 @@ def run_privacy_utility_experiments():
                     try:
                         out = fut.result()
                     except Exception as e:
-                        print(f"[PU][warn] n={n}, eps={eps}, run={run_idx}: worker failed: {e}")
+                        print(f"[PU][warn][sin] n={n}, eps={eps}, run={run_idx}: worker failed: {e}")
                         continue
 
                     pms_mses.append(out["pms_mse"])
@@ -999,7 +928,20 @@ def run_privacy_utility_experiments():
                     dp_mses.append(out["dp_mse"])
                     dp_times.append(out["dp_runtime"])
 
-                    # Log DP-only row
+                    with open(pms_perrun_csv, "a", newline="") as f:
+                        writer = csv.writer(f)
+                        writer.writerow(
+                            [
+                                n,
+                                eps,
+                                run_idx,
+                                out["data_seed"],
+                                out["pms_mse"],
+                                out["pms_runtime"],
+                                now_str(),
+                            ]
+                        )
+
                     with open(dp_perrun_csv, "a", newline="") as f:
                         writer = csv.writer(f)
                         writer.writerow(
@@ -1015,22 +957,6 @@ def run_privacy_utility_experiments():
                             ]
                         )
 
-                    # Log PMS-only row
-                    with open(pms_perrun_csv, "a", newline="") as f:
-                        writer = csv.writer(f)
-                        writer.writerow(
-                            [
-                                n,
-                                eps,
-                                run_idx,
-                                out["data_seed"],
-                                out["pms_mse"],
-                                out["pms_runtime"],
-                                now_str(),
-                            ]
-                        )
-
-                    # Log paired row
                     with open(paired_perrun_csv, "a", newline="") as f:
                         writer = csv.writer(f)
                         writer.writerow(
@@ -1049,22 +975,18 @@ def run_privacy_utility_experiments():
                         )
 
             if len(dp_mses) == 0:
-                print(f"[PU][warn] n={n}, eps={eps}: no successful paired runs.")
+                print(f"[PU][warn][sin] n={n}, eps={eps}: no successful runs.")
                 continue
 
-            # Aggregate
+            pms_mse_mean = float(np.mean(pms_mses))
+            pms_mse_se = safe_se(pms_mses)
+            pms_time_mean = float(np.mean(pms_times))
+            pms_time_std = safe_se(pms_times)
+
             dp_mean = float(np.mean(dp_mses))
             dp_se = safe_se(dp_mses)
-
-            pms_mse_mean = float(np.mean(pms_mses)) if len(pms_mses) > 0 else np.nan
-            # PMS MSE will be exactly zero by construction here
-            # because PMS is compared to itself on each run.
-
-            pms_time_mean = float(np.mean(pms_times)) if len(pms_times) > 0 else np.nan
-            pms_time_std = safe_std(pms_times)
-
             dp_time_mean = float(np.mean(dp_times))
-            dp_time_std = safe_std(dp_times)
+            dp_time_std = safe_se(dp_times)
 
             results.append(
                 [
@@ -1073,6 +995,7 @@ def run_privacy_utility_experiments():
                     dp_mean,
                     dp_se,
                     pms_mse_mean,
+                    pms_mse_se,
                     pms_time_mean,
                     pms_time_std,
                     dp_time_mean,
@@ -1081,9 +1004,9 @@ def run_privacy_utility_experiments():
             )
 
             msg = (
-                f"[PU] n={n}, eps={eps}: "
+                f"[PU][sin] n={n}, eps={eps}: "
                 f"DP-MSE={dp_mean:.4f}+-{dp_se:.4f}, "
-                f"PMS-MSE={pms_mse_mean:.4f}, "
+                f"PMS-MSE={pms_mse_mean:.4f}+-{pms_mse_se:.4f}, "
                 f"PMS-time={pms_time_mean:.4f}+-{pms_time_std:.4f}s, "
                 f"DP-time={dp_time_mean:.4f}+-{dp_time_std:.4f}s"
             )
@@ -1093,10 +1016,7 @@ def run_privacy_utility_experiments():
     return results, stats_summary
 
 
-def save_privacy_utility_results(results, stats_summary):
-    """
-    Save aggregate privacy-utility CSV and text summary.
-    """
+def save_privacy_utility_outputs(results, stats_summary):
     csv_path = os.path.join(results_dir, "privacy_utility_results_modal_regression_sin.csv")
     with open(csv_path, "w", newline="") as f:
         writer = csv.writer(f)
@@ -1106,35 +1026,27 @@ def save_privacy_utility_results(results, stats_summary):
                 "epsilon",
                 "DP_mse_mean",
                 "DP_mse_se",
-                "PMS_mse",
+                "PMS_mse_mean",
+                "PMS_mse_se",
                 "PMS_runtime_mean",
-                "PMS_runtime_std",
+                "PMS_runtime_se",
                 "DP_runtime_mean",
-                "DP_runtime_std",
+                "DP_runtime_se",
             ]
         )
         writer.writerows(results)
 
-    txt_path = os.path.join(results_dir, "stats_summary_modal_regression_sin.txt")
-    save_text(txt_path, stats_summary)
+    save_text(os.path.join(results_dir, "stats_summary_modal_regression_sin.txt"), stats_summary)
 
     print(f"\n[saved] Summary CSV -> {csv_path}")
-    print(f"[saved] Stats summary -> {txt_path}")
+    print("[saved] Stats summary -> stats_summary_modal_regression_sin.txt")
 
 
-def plot_privacy_utility_results(results):
-    """
-    Plot privacy-utility MSE vs epsilon for sinusoidal mixture.
-
-    PMS baseline is a horizontal line at zero MSE for each n, since PMS is
-    compared to itself. That remains true even though PMS is rerun each time.
-    """
+def plot_privacy_utility(results):
     if len(results) == 0:
-        print("[PU] No results available; skipping privacy-utility plot.")
         return
 
     print("[PU] Generating privacy-utility plot (sinusoidal mixture)...")
-
     fig, ax = plt.subplots(figsize=(8, 6))
     palette = sns.color_palette("Set2", len(n_values))
 
@@ -1146,11 +1058,6 @@ def plot_privacy_utility_results(results):
 
         if len(eps_subset) == 0:
             continue
-
-        sort_idx = np.argsort(np.asarray(eps_subset, dtype=float))
-        eps_subset = list(np.asarray(eps_subset)[sort_idx])
-        mse_subset = list(np.asarray(mse_subset)[sort_idx])
-        mse_errs = list(np.asarray(mse_errs)[sort_idx])
 
         ax.errorbar(
             eps_subset,
@@ -1178,41 +1085,23 @@ def plot_privacy_utility_results(results):
 
     ax.set_xlabel("Privacy budget $\\epsilon$")
     ax.set_xscale("log")
+    ax.set_yscale("log")
     ax.set_ylabel("MSE")
-    ax.set_title("Privacy-Utility Tradeoff for Sinusoidal 2-Component DP Modal Regression")
+    ax.set_title("Privacy-Utility Tradeoff for Sinusoidal DP Modal Regression")
     ax.grid(axis="y", linestyle="--", alpha=0.4)
     ax.legend(ncol=1, loc="upper right")
     plt.tight_layout()
-    plt.show()
 
     pu_path = os.path.join(results_dir, "privacy_utility_pretty_modal_regression_sin.pdf")
     fig.savefig(pu_path, dpi=120)
+    plt.show()
     plt.close(fig)
-
     print(f"[saved] Privacy-utility plot -> {pu_path}")
 
 
-# ---------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------
+def run_hyperparameter_sweeps():
+    print("\n[hyperparam] Starting DP-PMS hyperparameter sweeps for sinusoidal mixture (C^*, m)...")
 
-
-def main():
-    # ------------------------------------------------------------
-    # Baseline visualization on a fixed illustrative dataset
-    # ------------------------------------------------------------
-    make_baseline_visualizations()
-
-    results, stats_summary = run_privacy_utility_experiments()
-    save_privacy_utility_results(results, stats_summary)
-    plot_privacy_utility_results(results)
-
-    # ------------------------------------------------------------
-    # Hyperparameter sweeps: MSE vs C^* and vs m
-    # ------------------------------------------------------------
-    print("\n[hyperparam] Starting DP-PMS hyperparameter sweeps (C^*, m) for sinusoidal mixture...")
-
-    # --- MSE vs C^* across n ---
     clip_results_by_n = sweep_clip_multiplier_modal(
         n_list=n_values,
         clip_values=clip_grid,
@@ -1222,23 +1111,16 @@ def main():
         n_reps=n_reps_hparam,
         base_seed=12345,
     )
+    clip_txt_path = os.path.join(results_dir, "mse_vs_clip_multiplier_multi_n_sin.txt")
+    save_clip_multiplier_results_txt(clip_results_by_n, clip_txt_path)
 
-    clip_txt_path = os.path.join(results_dir, "mse_vs_clip_multiplier_multi_n_modal_sin.txt")
-    save_clip_multiplier_results_txt(
-        clip_results_by_n,
-        clip_grid,
-        clip_txt_path,
-    )
-
-    clip_plot_path = os.path.join(results_dir, "mse_vs_clip_multiplier_multi_n_modal_sin.pdf")
+    clip_plot_path = os.path.join(results_dir, "mse_vs_clip_multiplier_multi_n_sin.pdf")
     plot_clip_multiplier_results_multi_n_modal(
         clip_results_by_n,
-        clip_grid,
         n_values,
         clip_plot_path,
     )
 
-    # --- MSE vs minibatch size m across n ---
     m_results_by_n = sweep_minibatch_size_modal(
         n_list=n_values,
         m_frac_grid=m_grid_frac,
@@ -1248,21 +1130,25 @@ def main():
         n_reps=n_reps_hparam,
         base_seed=54321,
     )
+    m_txt_path = os.path.join(results_dir, "mse_vs_minibatch_grid_sin.txt")
+    save_minibatch_results_txt(m_results_by_n, m_txt_path)
 
-    m_txt_path = os.path.join(results_dir, "mse_vs_minibatch_grid_modal_sin.txt")
-    save_minibatch_results_txt(
-        m_results_by_n,
-        m_txt_path,
-    )
-
-    m_plot_path = os.path.join(results_dir, "mse_vs_minibatch_grid_modal_sin.pdf")
+    m_plot_path = os.path.join(results_dir, "mse_vs_minibatch_grid_sin.pdf")
     plot_minibatch_results_grid_modal(
         m_results_by_n,
         n_values,
         m_plot_path,
     )
 
-    print("\n[done] Modal regression DP-PMS sinusoidal experiments (including C^* and m sweeps) complete.")
+    print("\n[done] Sinusoidal modal regression DP-PMS experiments complete.")
+
+
+def main():
+    make_baseline_visualizations()
+    results, stats_summary = run_privacy_utility_experiments()
+    save_privacy_utility_outputs(results, stats_summary)
+    plot_privacy_utility(results)
+    run_hyperparameter_sweeps()
 
 
 if __name__ == "__main__":

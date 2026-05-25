@@ -1,5 +1,15 @@
-Silverman bandwidth h_base = 1.73120707
-MS Clustering: ARI=0.6566, NMI=0.7237, MSE=0.199906, Runtime=0.0269s
-DP-GRAMS-C: ARI=0.7588, NMI=0.8055, MSE=0.104236, Runtime=0.0255s
-KMeans: ARI=0.9028, NMI=0.8776, MSE=0.000213, Runtime=0.0404s
-DP-KMeans: ARI=0.6356, NMI=0.7245, MSE=0.765406, Runtime=0.0082s
+Silverman bandwidth h_base = 0.43110254
+All clustering and MSE are in standardized feature space.
+DP-GRAMS-C candidate_points = None; default public DAP grid is used.
+DP-GRAMS-C clip_multiplier = 0.05
+DP-GRAMS-C kappa_init = 2.0
+DP-GRAMS-C init_epsilon_frac = 0.3
+DP-GRAMS-C c_rho = 3.0
+DP-GRAMS-C dap_score_multiplier = 3.0
+DP-GRAMS-C dap_grid_multiplier = 1.0
+DP-GRAMS-C R = None
+
+MS Clustering: ARI=0.7599, NMI=0.7201, MSE=0.043743, Runtime=0.0196s
+DP-GRAMS-C: ARI=0.7269, NMI=0.7036, MSE=0.056216, Runtime=0.0030s
+KMeans: ARI=0.7534, NMI=0.7149, MSE=0.001815, Runtime=0.0311s
+DP-KMeans: ARI=0.6205, NMI=0.6375, MSE=0.290360, Runtime=0.0082s
